@@ -4,12 +4,19 @@ Broadcasts zone status, alerts, and KPIs to connected clients
 """
 
 import asyncio
-import json
 import logging
+import math
 from typing import Set, Optional
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect, status
-from database import get_db_connection, execute_query
+import pandas as pd
+from database import (
+    DataSourceUnavailableError,
+    get_active_alerts,
+    get_zone_summary,
+    load_data,
+)
+from routes.alerts import DEFAULT_THRESHOLDS
 
 logger = logging.getLogger(__name__)
 
@@ -92,107 +99,191 @@ class ConnectionManager:
     async def _build_live_update(self) -> Optional[dict]:
         """Build live update message with current zone status and KPIs"""
         try:
-            with get_db_connection() as conn:
-                # Get latest readings by zone from runway_data
-                zones_query = """
-                SELECT DISTINCT zone FROM runway_data ORDER BY zone
-                """
-                zone_ids = execute_query(zones_query, fetch_all=True)
-                
-                zones_status = {}
-                for zone_row in zone_ids:
-                    zone_id = zone_row[0] if isinstance(zone_row, tuple) else zone_row.get('zone', 0)
-                    
-                    # Get latest data for this zone
-                    zone_query = """
-                    SELECT zone, 
-                           AVG(stress) as avg_stress,
-                           AVG(rubber_mm) as avg_rubber,
-                           MAX(temperature_C) as max_temp,
-                           COUNT(*) as reading_count,
-                           COUNT(CASE WHEN anomaly = 1 THEN 1 END) as anomaly_count
-                    FROM runway_data
-                    WHERE zone = ? AND timestamp > datetime('now', '-1 hour')
-                    GROUP BY zone
-                    """
-                    zone_data = execute_query(zone_query, (zone_id,), fetch_one=True)
-                    
-                    if zone_data:
-                        zone_dict = dict(zone_data) if not isinstance(zone_data, dict) else zone_data
-                        status_str = "NORMAL"
+            data = load_data(strict=True)
+            if not isinstance(data, pd.DataFrame):
+                raise TypeError("Dashboard data loader did not return a DataFrame")
 
-                        if zone_dict.get("avg_stress", 0) > 80:
-                            status_str = "CRITICAL"
-                        elif zone_dict.get("avg_stress", 0) > 60:
-                            status_str = "WARNING"
-                        elif zone_dict.get("anomaly_count", 0) > 0:
-                            status_str = "ANOMALY"
+            alert_data = data.copy()
+            alert_columns = (
+                "stress",
+                "rubber_mm",
+                "cracks_mm",
+                "water_mm",
+                "fod_weight_g",
+                "anomaly",
+            )
+            for column in alert_columns:
+                if column not in alert_data:
+                    alert_data[column] = float("nan")
+                else:
+                    alert_data[column] = pd.to_numeric(
+                        alert_data[column],
+                        errors="coerce",
+                    )
+            alerts = get_active_alerts(alert_data, DEFAULT_THRESHOLDS)
+            recent_data = self._get_recent_data(data)
+            usable_data = self._get_usable_data(recent_data)
+            zone_summaries = get_zone_summary(usable_data)
 
-                        zones_status[zone_id] = {
-                            "name": f"Zone {zone_id}",
-                            "status": status_str,
-                            "avg_stress": round(zone_dict.get("avg_stress", 0), 2),
-                            "avg_rubber": round(zone_dict.get("avg_rubber", 0), 2),
-                        "max_temp": zone_dict.get("max_temp", 0),
-                        "max_humidity": zone_dict.get("max_humidity", 0),
-                        "anomalies": zone_dict.get("anomaly_count", 0),
-                    }
-
-                # Get active alerts count
-                alerts_query = """
-                SELECT resolved,
-                       COUNT(*) as count
-                FROM alerts
-                WHERE timestamp > datetime('now', '-24 hours')
-                GROUP BY resolved
-                """
-                alerts_result = execute_query(alerts_query, fetch_all=True)
-                active_alerts = 0
-                for alert in alerts_result:
-                    if dict(alert).get("resolved") == 0:
-                        active_alerts = dict(alert).get("count", 0)
-
-                # Get overall KPIs
-                kpis_query = """
-                SELECT COUNT(DISTINCT flight_id) as total_flights,
-                       COUNT(CASE WHEN anomaly = 1 THEN 1 END) as anomalies,
-                       AVG(stress) as avg_stress,
-                       AVG(rubber_mm) as avg_rubber,
-                       MAX(stress) as max_stress
-                FROM runway_data
-                WHERE timestamp > datetime('now', '-1 hour')
-                """
-                kpis = dict(execute_query(kpis_query, fetch_one=True))
-
-                # Find worst zone
-                worst_zone = "Zone-01"
-                worst_stress = 0
-                for zone_id, zone_data in zones_status.items():
-                    if zone_data["avg_stress"] > worst_stress:
-                        worst_stress = zone_data["avg_stress"]
-                        worst_zone = zone_data["name"]
-
-                # Build message
-                message = {
-                    "timestamp": datetime.utcnow().isoformat(),
-                    "type": "live_update",
-                    "zones": zones_status,
-                    "active_alerts": active_alerts,
-                    "kpis": {
-                        "flights": kpis.get("total_flights", 0),
-                        "anomalies": kpis.get("anomalies", 0),
-                        "worst_zone": worst_zone,
-                        "avg_stress": round(kpis.get("avg_stress", 0), 2),
-                        "avg_rubber": round(kpis.get("avg_rubber", 0), 2),
-                        "max_stress": round(kpis.get("max_stress", 0), 2),
-                    },
+            zones_status = {}
+            for summary in zone_summaries:
+                zone_id = summary["zone"]
+                zone_data = usable_data[usable_data["zone"] == zone_id]
+                avg_stress = self._finite_number(summary["avg_stress"])
+                status_str = (
+                    summary["status"].upper()
+                    if avg_stress is not None
+                    else "NO_DATA"
+                )
+                zones_status[zone_id] = {
+                    "name": f"Zone {zone_id}",
+                    "status": status_str,
+                    "avg_stress": avg_stress,
+                    "avg_rubber": self._finite_number(summary["avg_rubber"]),
+                    "max_temp": self._aggregate(zone_data, "temperature_C", "max"),
+                    "max_humidity": self._aggregate(zone_data, "humidity_pct", "max"),
+                    "anomalies": int(summary["anomaly_count"]),
                 }
 
-                return message
+            worst_zone = None
+            worst_stress = None
+            for zone_id, zone_data in zones_status.items():
+                if (
+                    zone_data["avg_stress"] is not None
+                    and (worst_stress is None or zone_data["avg_stress"] > worst_stress)
+                ):
+                    worst_stress = zone_data["avg_stress"]
+                    worst_zone = zone_data["name"]
 
+            anomaly_values = usable_data["anomaly"]
+            flight_ids = usable_data["flight_id"].replace("", pd.NA).dropna()
+            return {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "type": "live_update",
+                "zones": zones_status,
+                "active_alerts": len(alerts),
+                "kpis": {
+                    "flights": int(flight_ids.nunique()),
+                    "anomalies": int((anomaly_values == 1).sum()),
+                    "worst_zone": worst_zone,
+                    "avg_stress": self._aggregate(usable_data, "stress", "mean"),
+                    "avg_rubber": self._aggregate(usable_data, "rubber_mm", "mean"),
+                    "max_stress": self._aggregate(usable_data, "stress", "max"),
+                },
+            }
+
+        except DataSourceUnavailableError as e:
+            logger.error(f"Error loading live update data: {e}")
+            return None
         except Exception as e:
             logger.error(f"Error building live update: {e}")
             return None
+
+    @classmethod
+    def _get_recent_data(
+        cls,
+        data: pd.DataFrame,
+        now: Optional[datetime] = None,
+        local_timezone=None,
+    ) -> pd.DataFrame:
+        if data.empty or "timestamp" not in data.columns:
+            return data.iloc[0:0].copy()
+
+        converted = data["timestamp"].map(
+            lambda value: cls._timestamp_to_utc(value, local_timezone)
+        )
+        timestamps = pd.to_datetime(converted, errors="coerce", utc=True)
+        now_utc = pd.Timestamp(
+            datetime.now(timezone.utc) if now is None else now
+        )
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.to_pydatetime().astimezone(timezone.utc)
+        else:
+            now_utc = now_utc.tz_convert("UTC")
+        cutoff = now_utc - pd.Timedelta(hours=1)
+        recent_mask = timestamps.notna() & (timestamps >= cutoff)
+        recent = data.loc[recent_mask].copy()
+        recent["timestamp"] = timestamps.loc[recent_mask]
+        return recent
+
+    @staticmethod
+    def _timestamp_to_utc(value, local_timezone=None):
+        """Normalize timestamps; naive legacy values use this process's local timezone.
+
+        If historical data was moved between timezones, its original timezone
+        cannot be recovered from a naive timestamp.
+        """
+        try:
+            if value is None or pd.isna(value):
+                return pd.NaT
+
+            timestamp = pd.Timestamp(value)
+            if pd.isna(timestamp):
+                return pd.NaT
+            if timestamp.tzinfo is None:
+                if local_timezone is None:
+                    return timestamp.to_pydatetime().astimezone(timezone.utc)
+                timestamp = timestamp.tz_localize(
+                    local_timezone,
+                    ambiguous="NaT",
+                    nonexistent="NaT",
+                )
+                if pd.isna(timestamp):
+                    return pd.NaT
+            return timestamp.tz_convert("UTC")
+        except (OverflowError, OSError, TypeError, ValueError):
+            return pd.NaT
+
+    @staticmethod
+    def _get_usable_data(data: pd.DataFrame) -> pd.DataFrame:
+        prepared = data.copy()
+        numeric_columns = (
+            "zone",
+            "stress",
+            "rubber_mm",
+            "cracks_mm",
+            "water_mm",
+            "fod_weight_g",
+            "temperature_C",
+            "humidity_pct",
+            "rain_mm",
+            "anomaly",
+        )
+        for column in numeric_columns:
+            if column not in prepared:
+                prepared[column] = float("nan")
+            prepared[column] = pd.to_numeric(prepared[column], errors="coerce")
+
+        for column in ("flight_id", "aircraft"):
+            if column not in prepared:
+                prepared[column] = ""
+            else:
+                prepared[column] = prepared[column].fillna("")
+
+        valid_zone = prepared["zone"].notna() & (prepared["zone"] % 1 == 0)
+        measurement_columns = numeric_columns[1:]
+        has_measurement = prepared[list(measurement_columns)].notna().any(axis=1)
+        usable = prepared.loc[valid_zone & has_measurement].copy()
+        usable["zone"] = usable["zone"].astype(int)
+        return usable
+
+    @staticmethod
+    def _finite_number(value):
+        if value is None or pd.isna(value):
+            return None
+        number = float(value)
+        return number if math.isfinite(number) else None
+
+    @classmethod
+    def _aggregate(cls, data: pd.DataFrame, column: str, operation: str):
+        if column not in data:
+            return None
+        values = pd.to_numeric(data[column], errors="coerce").dropna()
+        if values.empty:
+            return None
+        value = values.mean() if operation == "mean" else values.max()
+        finite = cls._finite_number(value)
+        return round(finite, 2) if finite is not None else None
 
 
 # Global connection manager

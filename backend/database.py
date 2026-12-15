@@ -23,6 +23,10 @@ class TelemetryIdentityConflictError(sqlite3.IntegrityError):
     """A telemetry identity was reused for a different serialized packet."""
 
 
+class DataSourceUnavailableError(RuntimeError):
+    """Raised when strict runway-data loading cannot read any configured source."""
+
+
 SENSOR_TELEMETRY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sensor_telemetry (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -185,34 +189,53 @@ def insert_sensor_telemetry(
         conn.close()
 
 
-def load_data() -> pd.DataFrame:
+def load_data(strict: bool = False) -> pd.DataFrame:
     """
     Load runway data from SQLite or CSV fallback.
-    
+
+    In strict mode, raise DataSourceUnavailableError when no source can be read.
+    A successfully read empty source remains a valid empty DataFrame.
+
     Returns:
         pd.DataFrame: Validated runway data
     """
-    df = None
-    
-    # Try SQLite first
+    read_errors = []
+
     if os.path.exists(DB_PATH):
+        conn = None
         try:
             conn = sqlite3.connect(DB_PATH)
             df = pd.read_sql("SELECT * FROM runway_data", conn, parse_dates=["timestamp"])
-            conn.close()
             return validate_data(df)
         except Exception as e:
+            read_errors.append(("SQLite", e))
             logger.warning(f"SQLite error: {e}, falling back to CSV...")
-    
-    # Fall back to CSV
+        finally:
+            if conn is not None:
+                conn.close()
+
     if os.path.exists(CSV_PATH):
         try:
             df = pd.read_csv(CSV_PATH, parse_dates=["timestamp"])
             return validate_data(df)
         except Exception as e:
+            read_errors.append(("CSV", e))
             logger.error(f"CSV error: {e}")
-            return pd.DataFrame()
-    
+
+    if strict:
+        if read_errors:
+            details = "; ".join(
+                f"{source} read failed: {error}" for source, error in read_errors
+            )
+            error = DataSourceUnavailableError(
+                f"Unable to load runway data from configured sources: {details}"
+            )
+            raise error from read_errors[-1][1]
+        raise DataSourceUnavailableError(
+            "No readable runway data source found; configured SQLite and CSV "
+            "paths do not exist"
+        )
+
     logger.warning("No data source found")
     return pd.DataFrame()
 
