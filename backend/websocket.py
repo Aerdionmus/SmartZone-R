@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 MAX_CONNECTIONS = 50
 PUSH_INTERVAL_SECONDS = 2
+ACCEPT_TIMEOUT_SECONDS = 5
+SEND_TIMEOUT_SECONDS = 5
 
 
 class ConnectionManager:
@@ -30,73 +32,149 @@ class ConnectionManager:
     def __init__(self):
         self.active_connections: Set[WebSocket] = set()
         self.broadcast_task: Optional[asyncio.Task] = None
+        self._connections_lock: Optional[asyncio.Lock] = None
+        self._pending_connections = 0
+        self._payload_failure_logged = False
+        self._broadcast_failure_logged = False
+
+    def _get_connections_lock(self) -> asyncio.Lock:
+        if self._connections_lock is None:
+            self._connections_lock = asyncio.Lock()
+        return self._connections_lock
 
     async def connect(self, websocket: WebSocket) -> bool:
         """Accept new WebSocket connection"""
-        if len(self.active_connections) >= MAX_CONNECTIONS:
-            return False
+        async with self._get_connections_lock():
+            if len(self.active_connections) + self._pending_connections >= MAX_CONNECTIONS:
+                return False
+            self._pending_connections += 1
 
-        await websocket.accept()
-        self.active_connections.add(websocket)
-        logger.info(f"Client connected. Total: {len(self.active_connections)}")
+        reservation_active = True
+        try:
+            await asyncio.wait_for(
+                websocket.accept(),
+                timeout=ACCEPT_TIMEOUT_SECONDS,
+            )
+            async with self._get_connections_lock():
+                self._pending_connections -= 1
+                reservation_active = False
+                self.active_connections.add(websocket)
+                connection_count = len(self.active_connections)
+        except BaseException:
+            if reservation_active:
+                async with self._get_connections_lock():
+                    self._pending_connections -= 1
+            try:
+                await asyncio.wait_for(
+                    websocket.close(code=status.WS_1011_INTERNAL_ERROR),
+                    timeout=SEND_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                logger.debug("Error closing failed WebSocket handshake", exc_info=True)
+            raise
+
+        logger.info("Client connected. Total: %s", connection_count)
         return True
 
-    async def disconnect(self, websocket: WebSocket):
+    async def disconnect(self, websocket: WebSocket) -> bool:
         """Remove disconnected client"""
-        self.active_connections.discard(websocket)
-        logger.info(f"Client disconnected. Total: {len(self.active_connections)}")
+        async with self._get_connections_lock():
+            was_connected = websocket in self.active_connections
+            self.active_connections.discard(websocket)
+            connection_count = len(self.active_connections)
+        if was_connected:
+            logger.info(f"Client disconnected. Total: {connection_count}")
+        return was_connected
 
     async def broadcast(self, message: dict):
         """Send message to all connected clients"""
-        disconnected = set()
+        async with self._get_connections_lock():
+            connections = tuple(self.active_connections)
 
-        for connection in self.active_connections.copy():
-            try:
-                await connection.send_json(message)
-            except Exception as e:
-                logger.warning(f"Error sending to client: {e}")
-                disconnected.add(connection)
+        if not connections:
+            return
+
+        await asyncio.gather(
+            *(self._send_to_client(connection, message) for connection in connections)
+        )
+
+    async def _send_to_client(self, connection: WebSocket, message: dict):
+        try:
+            await asyncio.wait_for(
+                connection.send_json(message),
+                timeout=SEND_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("Error sending to WebSocket client: %s", error)
+            if await self.disconnect(connection):
                 try:
-                    await connection.close(code=status.WS_1011_SERVER_ERROR)
+                    await asyncio.wait_for(
+                        connection.close(code=status.WS_1011_INTERNAL_ERROR),
+                        timeout=SEND_TIMEOUT_SECONDS,
+                    )
                 except Exception:
-                    pass
+                    logger.debug("Error closing failed WebSocket client", exc_info=True)
 
-        # Clean up disconnected clients
-        for conn in disconnected:
-            await self.disconnect(conn)
+    async def _has_connections(self) -> bool:
+        async with self._get_connections_lock():
+            return bool(self.active_connections)
 
     async def start_broadcast(self):
         """Start periodic broadcast of zone status and KPIs"""
         while True:
+            await asyncio.sleep(PUSH_INTERVAL_SECONDS)
+            if not await self._has_connections():
+                continue
+
             try:
-                # Wait for next push interval
-                await asyncio.sleep(PUSH_INTERVAL_SECONDS)
-
-                # Skip if no connected clients
-                if not self.active_connections:
-                    continue
-
-                # Fetch current data from database
                 message = await self._build_live_update()
-
-                # Broadcast to all clients
                 if message:
                     await self.broadcast(message)
-
-            except Exception as e:
-                logger.error(f"Broadcast error: {e}")
+                self._broadcast_failure_logged = False
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if not self._broadcast_failure_logged:
+                    logger.exception("Broadcast cycle failed")
+                    self._broadcast_failure_logged = True
                 await asyncio.sleep(PUSH_INTERVAL_SECONDS)
 
+    def start_broadcast_task(self) -> asyncio.Task:
+        """Start one broadcast task, reusing an active task if present."""
+        if self.broadcast_task is None or self.broadcast_task.done():
+            self.broadcast_task = asyncio.create_task(
+                self.start_broadcast(),
+                name="websocket-broadcaster",
+            )
+            logger.info("WebSocket broadcaster started")
+        return self.broadcast_task
+
     async def stop_broadcast(self):
-        """Stop periodic broadcasts"""
-        if self.broadcast_task:
-            self.broadcast_task.cancel()
-            try:
-                await self.broadcast_task
-            except asyncio.CancelledError:
-                pass
+        """Cancel and await periodic broadcasts; safe to call repeatedly."""
+        task = self.broadcast_task
+        if task is None:
+            return
+
+        try:
+            if not task.done():
+                task.cancel()
+            result, = await asyncio.gather(task, return_exceptions=True)
+            if isinstance(result, BaseException) and not isinstance(
+                result, asyncio.CancelledError
+            ):
+                raise result
+        finally:
+            if self.broadcast_task is task:
+                self.broadcast_task = None
 
     async def _build_live_update(self) -> Optional[dict]:
+        """Build a live update without blocking the async event loop."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._build_live_update_sync)
+
+    def _build_live_update_sync(self) -> Optional[dict]:
         """Build live update message with current zone status and KPIs"""
         try:
             data = load_data(strict=True)
@@ -157,7 +235,7 @@ class ConnectionManager:
 
             anomaly_values = usable_data["anomaly"]
             flight_ids = usable_data["flight_id"].replace("", pd.NA).dropna()
-            return {
+            payload = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "type": "live_update",
                 "zones": zones_status,
@@ -171,13 +249,20 @@ class ConnectionManager:
                     "max_stress": self._aggregate(usable_data, "stress", "max"),
                 },
             }
+            self._payload_failure_logged = False
+            return payload
 
         except DataSourceUnavailableError as e:
-            logger.error(f"Error loading live update data: {e}")
+            self._log_payload_failure("Error loading live update data: %s", e)
             return None
         except Exception as e:
-            logger.error(f"Error building live update: {e}")
+            self._log_payload_failure("Error building live update: %s", e)
             return None
+
+    def _log_payload_failure(self, message: str, error: Exception):
+        if not self._payload_failure_logged:
+            logger.error(message, error)
+            self._payload_failure_logged = True
 
     @classmethod
     def _get_recent_data(
@@ -326,23 +411,20 @@ async def websocket_endpoint(websocket: WebSocket, token: Optional[str]):
         return
 
     try:
-        # Keep connection alive and handle incoming messages
         while True:
             data = await websocket.receive_text()
-            # Echo back or handle commands if needed
             logger.debug(f"WebSocket message: {data}")
-
     except WebSocketDisconnect:
-        await manager.disconnect(websocket)
+        pass
     except Exception as e:
         logger.error(f"WebSocket error: {e}")
+    finally:
         await manager.disconnect(websocket)
 
 
 async def start_websocket_broadcaster():
     """Start the background broadcast task"""
-    manager.broadcast_task = asyncio.create_task(manager.start_broadcast())
-    logger.info("WebSocket broadcaster started")
+    manager.start_broadcast_task()
 
 
 async def stop_websocket_broadcaster():

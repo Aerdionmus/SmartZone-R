@@ -1,7 +1,9 @@
+import asyncio
 import importlib
 import json
 import sqlite3
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -467,3 +469,347 @@ def test_sqlite_connection_closes_after_failed_read(tmp_path, monkeypatch):
     assert len(opened_connections) == 1
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         opened_connections[0].execute("SELECT 1")
+
+
+class FakeWebSocket:
+    def __init__(self, *, accept_gate=None, send=None):
+        self.accept_gate = accept_gate
+        self.send = send
+        self.messages = []
+        self.closed = False
+
+    async def accept(self):
+        if self.accept_gate is not None:
+            await self.accept_gate.wait()
+
+    async def send_json(self, message):
+        if self.send is not None:
+            await self.send(message)
+        self.messages.append(message)
+
+    async def close(self, code=None):
+        self.closed = True
+
+
+def test_connection_acceptance_succeeds_and_releases_reservation():
+    manager = websocket_module.ConnectionManager()
+    client = FakeWebSocket()
+
+    async def exercise():
+        assert await manager.connect(client)
+        assert client in manager.active_connections
+        assert manager._pending_connections == 0
+
+    asyncio.run(exercise())
+
+
+def test_accept_timeout_releases_capacity_and_closes_partial_connection(monkeypatch):
+    monkeypatch.setattr(websocket_module, "MAX_CONNECTIONS", 1)
+    monkeypatch.setattr(websocket_module, "ACCEPT_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(websocket_module, "SEND_TIMEOUT_SECONDS", 0.01)
+    manager = websocket_module.ConnectionManager()
+
+    async def exercise():
+        accept_started = asyncio.Event()
+        never_accept = asyncio.Event()
+
+        class StalledWebSocket(FakeWebSocket):
+            async def accept(self):
+                accept_started.set()
+                await never_accept.wait()
+
+        stalled = StalledWebSocket()
+        with pytest.raises(asyncio.TimeoutError):
+            await manager.connect(stalled)
+
+        assert accept_started.is_set()
+        assert manager._pending_connections == 0
+        assert stalled not in manager.active_connections
+        assert stalled.closed
+
+        subsequent = FakeWebSocket()
+        assert await manager.connect(subsequent)
+        assert subsequent in manager.active_connections
+        assert manager._pending_connections == 0
+
+    asyncio.run(exercise())
+
+
+def test_accept_exception_releases_reservation_and_closes_socket():
+    manager = websocket_module.ConnectionManager()
+    failed = FakeWebSocket()
+
+    async def fail_accept():
+        raise RuntimeError("handshake failed")
+
+    failed.accept = fail_accept
+
+    async def exercise():
+        with pytest.raises(RuntimeError, match="handshake failed"):
+            await manager.connect(failed)
+
+        assert manager._pending_connections == 0
+        assert failed not in manager.active_connections
+        assert failed.closed
+
+        subsequent = FakeWebSocket()
+        assert await manager.connect(subsequent)
+        assert manager._pending_connections == 0
+
+    asyncio.run(exercise())
+
+
+def test_cancellation_during_accept_releases_capacity_and_closes_socket(monkeypatch):
+    monkeypatch.setattr(websocket_module, "MAX_CONNECTIONS", 1)
+    monkeypatch.setattr(websocket_module, "SEND_TIMEOUT_SECONDS", 0.01)
+    manager = websocket_module.ConnectionManager()
+
+    async def exercise():
+        accept_started = asyncio.Event()
+        never_accept = asyncio.Event()
+
+        class StalledWebSocket(FakeWebSocket):
+            async def accept(self):
+                accept_started.set()
+                await never_accept.wait()
+
+        stalled = StalledWebSocket()
+        connect_task = asyncio.create_task(manager.connect(stalled))
+        await asyncio.wait_for(accept_started.wait(), timeout=0.1)
+        connect_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connect_task
+
+        assert manager._pending_connections == 0
+        assert stalled not in manager.active_connections
+        assert stalled.closed
+
+        subsequent = FakeWebSocket()
+        assert await manager.connect(subsequent)
+        assert subsequent in manager.active_connections
+        assert manager._pending_connections == 0
+
+    asyncio.run(exercise())
+
+
+def test_broadcaster_start_is_idempotent_and_shutdown_is_restartable(monkeypatch):
+    monkeypatch.setattr(websocket_module, "PUSH_INTERVAL_SECONDS", 60)
+    manager = websocket_module.ConnectionManager()
+
+    async def exercise_lifecycle():
+        first_task = manager.start_broadcast_task()
+        assert manager.start_broadcast_task() is first_task
+
+        await manager.stop_broadcast()
+        assert first_task.done()
+        assert first_task.cancelled()
+        assert manager.broadcast_task is None
+
+        await manager.stop_broadcast()
+        assert manager.broadcast_task is None
+
+        restarted_task = manager.start_broadcast_task()
+        assert restarted_task is not first_task
+        await manager.stop_broadcast()
+        assert restarted_task.done()
+        assert restarted_task.cancelled()
+        assert manager.broadcast_task is None
+
+    asyncio.run(exercise_lifecycle())
+
+
+def test_no_clients_skips_payload_and_later_connection_receives_updates(monkeypatch):
+    monkeypatch.setattr(websocket_module, "PUSH_INTERVAL_SECONDS", 0.005)
+    manager = websocket_module.ConnectionManager()
+    build_calls = 0
+
+    async def build_payload():
+        nonlocal build_calls
+        build_calls += 1
+        return {"type": "live_update"}
+
+    monkeypatch.setattr(manager, "_build_live_update", build_payload)
+    client = FakeWebSocket()
+
+    async def exercise():
+        manager.start_broadcast_task()
+        await asyncio.sleep(0.03)
+        assert build_calls == 0
+
+        assert await manager.connect(client)
+        for _ in range(50):
+            if client.messages:
+                break
+            await asyncio.sleep(0.005)
+        assert client.messages == [{"type": "live_update"}]
+        assert build_calls >= 1
+        await manager.stop_broadcast()
+
+    asyncio.run(exercise())
+
+
+def test_broadcaster_recovers_after_payload_failure(monkeypatch, caplog):
+    monkeypatch.setattr(websocket_module, "PUSH_INTERVAL_SECONDS", 0.005)
+    manager = websocket_module.ConnectionManager()
+    client = FakeWebSocket()
+    calls = 0
+
+    async def build_payload():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("temporary payload failure")
+        return {"cycle": calls}
+
+    monkeypatch.setattr(manager, "_build_live_update", build_payload)
+
+    async def exercise():
+        await manager.connect(client)
+        manager.start_broadcast_task()
+        for _ in range(100):
+            if client.messages:
+                break
+            await asyncio.sleep(0.005)
+        assert client.messages == [{"cycle": 2}]
+        assert calls == 2
+        await manager.stop_broadcast()
+
+    asyncio.run(exercise())
+    assert caplog.text.count("Broadcast cycle failed") == 1
+
+
+def test_broadcaster_recovers_after_database_read_failure(runway_database, monkeypatch):
+    monkeypatch.setattr(websocket_module, "PUSH_INTERVAL_SECONDS", 0.005)
+    manager = websocket_module.ConnectionManager()
+    client = FakeWebSocket()
+    original_load_data = database.load_data
+    load_calls = 0
+
+    def fail_once_then_load(*, strict=False):
+        nonlocal load_calls
+        load_calls += 1
+        if load_calls == 1:
+            raise database.DataSourceUnavailableError("temporary database failure")
+        return original_load_data(strict=strict)
+
+    monkeypatch.setattr(websocket_module, "load_data", fail_once_then_load)
+
+    async def exercise():
+        await manager.connect(client)
+        manager.start_broadcast_task()
+        for _ in range(100):
+            if client.messages:
+                break
+            await asyncio.sleep(0.005)
+        assert load_calls >= 2
+        assert client.messages[0]["type"] == "live_update"
+        await manager.stop_broadcast()
+
+    asyncio.run(exercise())
+
+
+def test_synchronous_payload_build_does_not_block_event_loop(monkeypatch):
+    manager = websocket_module.ConnectionManager()
+
+    def slow_payload_build():
+        time.sleep(0.08)
+        return {"type": "live_update"}
+
+    monkeypatch.setattr(manager, "_build_live_update_sync", slow_payload_build)
+
+    async def exercise():
+        loop_responsive = asyncio.Event()
+
+        async def mark_loop_responsive():
+            await asyncio.sleep(0.01)
+            loop_responsive.set()
+
+        payload, _ = await asyncio.gather(
+            manager._build_live_update(),
+            mark_loop_responsive(),
+        )
+        assert payload == {"type": "live_update"}
+        assert loop_responsive.is_set()
+
+    asyncio.run(exercise())
+
+
+def test_failed_client_is_removed_without_blocking_healthy_delivery():
+    manager = websocket_module.ConnectionManager()
+    failed_client = FakeWebSocket()
+    healthy_client = FakeWebSocket()
+
+    async def fail_send(_message):
+        raise RuntimeError("client send failed")
+
+    failed_client.send = fail_send
+
+    async def exercise():
+        await manager.connect(failed_client)
+        await manager.connect(healthy_client)
+        await manager.broadcast({"type": "live_update"})
+
+        assert failed_client not in manager.active_connections
+        assert failed_client.closed
+        assert healthy_client.messages == [{"type": "live_update"}]
+
+    asyncio.run(exercise())
+
+
+def test_slow_client_times_out_without_delaying_healthy_client(monkeypatch):
+    monkeypatch.setattr(websocket_module, "SEND_TIMEOUT_SECONDS", 0.02)
+    manager = websocket_module.ConnectionManager()
+
+    async def exercise():
+        never_send = asyncio.Event()
+
+        async def slow_send(_message):
+            await never_send.wait()
+
+        slow_client = FakeWebSocket(send=slow_send)
+        healthy_client = FakeWebSocket()
+        await manager.connect(slow_client)
+        await manager.connect(healthy_client)
+        await asyncio.wait_for(
+            manager.broadcast({"type": "live_update"}),
+            timeout=0.1,
+        )
+
+        assert healthy_client.messages == [{"type": "live_update"}]
+        assert slow_client not in manager.active_connections
+        assert slow_client.closed
+
+    asyncio.run(exercise())
+
+
+def test_concurrent_connections_respect_capacity_limit(monkeypatch):
+    monkeypatch.setattr(websocket_module, "MAX_CONNECTIONS", 3)
+    manager = websocket_module.ConnectionManager()
+
+    async def exercise():
+        accept_gate = asyncio.Event()
+        capacity_reserved = asyncio.Event()
+        accepted_count = 0
+
+        class GatedWebSocket(FakeWebSocket):
+            async def accept(self):
+                nonlocal accepted_count
+                accepted_count += 1
+                if accepted_count == 3:
+                    capacity_reserved.set()
+                await accept_gate.wait()
+
+        clients = [GatedWebSocket(accept_gate=accept_gate) for _ in range(10)]
+        attempts = [
+            asyncio.create_task(manager.connect(client))
+            for client in clients
+        ]
+        await asyncio.wait_for(capacity_reserved.wait(), timeout=0.1)
+        accept_gate.set()
+        results = await asyncio.gather(*attempts)
+
+        assert sum(results) == 3
+        assert accepted_count == 3
+        assert len(manager.active_connections) == 3
+
+    asyncio.run(exercise())
