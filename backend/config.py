@@ -29,3 +29,15 @@ CSV_PATH = resolve_project_path(
 )
 SERIAL_PORT = os.getenv("SERIAL_PORT", "/dev/ttyUSB0")
 SERIAL_BAUDRATE = int(os.getenv("SERIAL_BAUDRATE", "115200"))
+
+try:
+    PHYSICAL_TELEMETRY_STALE_SECONDS = int(
+        os.getenv("PHYSICAL_TELEMETRY_STALE_SECONDS", "30")
+    )
+except ValueError as exc:
+    raise ValueError(
+        "PHYSICAL_TELEMETRY_STALE_SECONDS must be a positive integer"
+    ) from exc
+
+if PHYSICAL_TELEMETRY_STALE_SECONDS <= 0:
+    raise ValueError("PHYSICAL_TELEMETRY_STALE_SECONDS must be a positive integer")

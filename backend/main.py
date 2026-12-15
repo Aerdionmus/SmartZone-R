@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 # Ensure backend directory is in path for imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from routes import status, flights, analytics, alerts
+from routes import status, flights, analytics, alerts, hardware
 from serial_listener import start_serial_listener, stop_serial_listener, get_listener_status
 from auth import Authentication, AuthToken, get_current_user, require_permission
 from websocket import websocket_endpoint, start_websocket_broadcaster, stop_websocket_broadcaster
@@ -88,6 +88,7 @@ app.include_router(
     alerts.router,
     dependencies=[Depends(require_permission("read"))]
 )
+app.include_router(hardware.router)
 
 # Authentication Endpoints
 @app.post("/api/auth/login")

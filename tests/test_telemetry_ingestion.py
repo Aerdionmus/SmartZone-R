@@ -10,6 +10,8 @@ from backend import generate_data
 from backend.config import CSV_PATH, DB_PATH, PROJECT_ROOT, resolve_project_path
 from backend.database import (
     TelemetryIdentityConflictError,
+    get_latest_sensor_telemetry,
+    get_sensor_telemetry_history,
     initialize_database,
     insert_sensor_telemetry,
 )
@@ -42,6 +44,29 @@ def valid_payload():
 
 def encode_payload(data=None):
     return json.dumps(valid_payload() if data is None else data)
+
+
+def make_telemetry_record(
+    device_id,
+    boot_id,
+    sequence,
+    zone_id,
+    received_at_utc,
+    temperature=None,
+):
+    data = valid_payload()
+    data.update(
+        device_id=device_id,
+        boot_id=boot_id,
+        sequence=sequence,
+        zone_id=zone_id,
+    )
+    if temperature is not None:
+        data["measurements"]["temperature_c"] = temperature
+    return parse_telemetry(
+        encode_payload(data),
+        received_at_utc=received_at_utc,
+    )
 
 
 @pytest.fixture
@@ -197,6 +222,118 @@ def test_same_identity_with_different_payload_is_a_conflict(telemetry_db):
             "SELECT temperature_c, raw_payload FROM sensor_telemetry"
         ).fetchall()
     assert rows == [(28.4, original["raw_payload"])]
+
+
+def test_latest_sensor_telemetry_returns_one_latest_row_per_device(telemetry_db):
+    records = [
+        make_telemetry_record(
+            "device-a", "boot-a1", 1, 1, "2026-01-01T00:00:00.000Z"
+        ),
+        make_telemetry_record(
+            "device-a", "boot-a2", 1, 2, "2026-01-01T00:00:20.000Z"
+        ),
+        make_telemetry_record(
+            "device-b", "boot-b1", 1, 3, "2026-01-01T00:00:10.000Z"
+        ),
+    ]
+    for record in records:
+        assert insert_sensor_telemetry(record, telemetry_db) is True
+
+    latest = get_latest_sensor_telemetry(db_path=telemetry_db)
+    latest_device_a = get_latest_sensor_telemetry(
+        device_id="device-a",
+        db_path=telemetry_db,
+    )
+
+    assert [(row["device_id"], row["boot_id"]) for row in latest] == [
+        ("device-a", "boot-a2"),
+        ("device-b", "boot-b1"),
+    ]
+    assert len(latest_device_a) == 1
+    assert latest_device_a[0]["zone_id"] == 2
+    assert get_latest_sensor_telemetry("missing-device", telemetry_db) == []
+
+
+def test_sensor_telemetry_history_filters_and_orders_newest_first(telemetry_db):
+    records = [
+        make_telemetry_record(
+            "device-a", "boot-a", 1, 1, "2026-01-01T00:00:00.000Z"
+        ),
+        make_telemetry_record(
+            "device-a", "boot-a", 2, 2, "2026-01-01T00:00:10.000Z"
+        ),
+        make_telemetry_record(
+            "device-b", "boot-b", 1, 1, "2026-01-01T00:00:20.000Z"
+        ),
+    ]
+    for record in records:
+        insert_sensor_telemetry(record, telemetry_db)
+
+    history = get_sensor_telemetry_history(db_path=telemetry_db)
+    device_history = get_sensor_telemetry_history(
+        device_id="device-a",
+        db_path=telemetry_db,
+    )
+    zone_history = get_sensor_telemetry_history(
+        zone_id=1,
+        db_path=telemetry_db,
+    )
+    time_history = get_sensor_telemetry_history(
+        start_time="2026-01-01T00:00:10.000Z",
+        end_time="2026-01-01T00:00:20.000Z",
+        limit=1,
+        db_path=telemetry_db,
+    )
+
+    assert [
+        (row["device_id"], row["sequence"])
+        for row in history
+    ] == [("device-b", 1), ("device-a", 2), ("device-a", 1)]
+    assert [row["device_id"] for row in device_history] == ["device-a", "device-a"]
+    assert [row["device_id"] for row in zone_history] == ["device-b", "device-a"]
+    assert [row["device_id"] for row in time_history] == ["device-b"]
+
+
+def test_sensor_telemetry_history_breaks_timestamp_ties_by_row_id(telemetry_db):
+    timestamp = "2026-01-01T00:00:00.000Z"
+    first = make_telemetry_record("device-a", "boot-a", 1, 1, timestamp)
+    second = make_telemetry_record("device-a", "boot-a", 2, 1, timestamp)
+    insert_sensor_telemetry(first, telemetry_db)
+    insert_sensor_telemetry(second, telemetry_db)
+
+    history = get_sensor_telemetry_history(db_path=telemetry_db)
+    latest = get_latest_sensor_telemetry(db_path=telemetry_db)
+
+    assert [row["sequence"] for row in history] == [2, 1]
+    assert [row["sequence"] for row in latest] == [2]
+
+
+def test_sensor_telemetry_queries_handle_empty_tables_and_null_measurements(
+    telemetry_db,
+):
+    assert get_latest_sensor_telemetry(db_path=telemetry_db) == []
+    assert get_sensor_telemetry_history(db_path=telemetry_db) == []
+
+    record = make_telemetry_record(
+        "device-a",
+        "boot-a",
+        1,
+        1,
+        "2026-01-01T00:00:00.000Z",
+        temperature={"value": None, "valid": False},
+    )
+    insert_sensor_telemetry(record, telemetry_db)
+
+    latest = get_latest_sensor_telemetry(db_path=telemetry_db)[0]
+    assert latest["temperature_c"] is None
+    assert latest["temperature_valid"] == 0
+
+
+def test_sensor_telemetry_history_rejects_out_of_range_limits(telemetry_db):
+    with pytest.raises(ValueError):
+        get_sensor_telemetry_history(limit=0, db_path=telemetry_db)
+    with pytest.raises(ValueError):
+        get_sensor_telemetry_history(limit=1001, db_path=telemetry_db)
 
 
 def test_database_constraints_reject_out_of_range_measurement(telemetry_db):

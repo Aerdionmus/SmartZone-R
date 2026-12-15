@@ -8,7 +8,7 @@ import pandas as pd
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 if __package__:
     from .config import CSV_PATH, DB_PATH
@@ -187,6 +187,115 @@ def insert_sensor_telemetry(
         raise
     finally:
         conn.close()
+
+
+TELEMETRY_HISTORY_DEFAULT_LIMIT = 100
+TELEMETRY_HISTORY_MAX_LIMIT = 1000
+SENSOR_TELEMETRY_COLUMNS = (
+    "device_id",
+    "boot_id",
+    "sequence",
+    "zone_id",
+    "schema_version",
+    "device_uptime_ms",
+    "received_at_utc",
+    "source",
+    "temperature_c",
+    "temperature_valid",
+    "humidity_pct",
+    "humidity_valid",
+    "ultrasonic_distance_mm",
+    "ultrasonic_distance_valid",
+    "stress_adc_raw",
+    "stress_adc_valid",
+)
+
+
+def get_latest_sensor_telemetry(
+    device_id: Optional[str] = None,
+    db_path: Optional[Union[str, Path]] = None,
+) -> List[Dict[str, Any]]:
+    """Return the newest persisted observation for each device."""
+    path = Path(db_path) if db_path is not None else DB_PATH
+    columns = ", ".join(f"telemetry.{column}" for column in SENSOR_TELEMETRY_COLUMNS)
+    device_filter = "WHERE device_id = ?" if device_id is not None else ""
+    query = f"""
+        SELECT {columns}
+        FROM sensor_telemetry AS telemetry
+        JOIN (
+            SELECT device_id, MAX(received_at_utc) AS received_at_utc
+            FROM sensor_telemetry
+            {device_filter}
+            GROUP BY device_id
+        ) AS latest
+          ON latest.device_id = telemetry.device_id
+         AND latest.received_at_utc = telemetry.received_at_utc
+        WHERE telemetry.id = (
+            SELECT MAX(tie.id)
+            FROM sensor_telemetry AS tie
+            WHERE tie.device_id = telemetry.device_id
+              AND tie.received_at_utc = telemetry.received_at_utc
+        )
+        ORDER BY telemetry.received_at_utc DESC, telemetry.id DESC
+    """
+    connection = sqlite3.connect(path)
+    try:
+        connection.row_factory = sqlite3.Row
+        parameters = (device_id,) if device_id is not None else ()
+        rows = connection.execute(query, parameters).fetchall()
+    finally:
+        connection.close()
+    return [dict(row) for row in rows]
+
+
+def get_sensor_telemetry_history(
+    device_id: Optional[str] = None,
+    zone_id: Optional[int] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    limit: int = TELEMETRY_HISTORY_DEFAULT_LIMIT,
+    db_path: Optional[Union[str, Path]] = None,
+) -> List[Dict[str, Any]]:
+    """Return bounded physical observations, newest first."""
+    if type(limit) is not int or not 1 <= limit <= TELEMETRY_HISTORY_MAX_LIMIT:
+        raise ValueError(
+            "limit must be between 1 and "
+            f"{TELEMETRY_HISTORY_MAX_LIMIT}"
+        )
+
+    conditions = []
+    parameters = []
+    if device_id is not None:
+        conditions.append("device_id = ?")
+        parameters.append(device_id)
+    if zone_id is not None:
+        conditions.append("zone_id = ?")
+        parameters.append(zone_id)
+    if start_time is not None:
+        conditions.append("received_at_utc >= ?")
+        parameters.append(start_time)
+    if end_time is not None:
+        conditions.append("received_at_utc <= ?")
+        parameters.append(end_time)
+
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    columns = ", ".join(SENSOR_TELEMETRY_COLUMNS)
+    query = f"""
+        SELECT {columns}
+        FROM sensor_telemetry
+        {where_clause}
+        ORDER BY received_at_utc DESC, id DESC
+        LIMIT ?
+    """
+    parameters.append(limit)
+    path = Path(db_path) if db_path is not None else DB_PATH
+    connection = sqlite3.connect(path)
+    try:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(query, parameters).fetchall()
+    finally:
+        connection.close()
+    return [dict(row) for row in rows]
 
 
 def load_data(strict: bool = False) -> pd.DataFrame:

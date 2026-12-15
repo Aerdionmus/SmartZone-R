@@ -382,6 +382,7 @@ class SerialListener:
         """Return the listener's current connection and ingestion counters."""
         with self.lock:
             return {
+                "running": self.running,
                 "connected": self.connected,
                 "port": self.serial_port,
                 "last_reading": self.last_reading,
