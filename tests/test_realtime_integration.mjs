@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 class MockClassList {
   constructor(...classes) {
@@ -541,6 +543,79 @@ test('empty runway REST response clears REST-owned metrics but preserves live st
   assert.equal(elements['m-water'].textContent, 'N/A');
   assert.equal(elements['fod-bar'].style.width, '0%');
   assert.equal(elements['fod-value'].textContent, 'N/A');
+});
+
+test('consumes a live update produced by the SQLite-backed backend payload builder', () => {
+  const backendScript = `
+import asyncio
+import json
+import sqlite3
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path("backend").resolve()))
+import database
+import websocket
+
+with tempfile.TemporaryDirectory() as temporary_directory:
+    directory = Path(temporary_directory)
+    database_path = directory / "runway.sqlite3"
+    database.DB_PATH = database_path
+    database.CSV_PATH = directory / "missing.csv"
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("""
+            CREATE TABLE runway_data (
+                timestamp TEXT NOT NULL, flight_id TEXT, aircraft TEXT, zone INTEGER,
+                rubber_mm REAL, cracks_mm REAL, water_mm REAL, stress REAL,
+                fod_weight_g REAL, temperature_C REAL, humidity_pct REAL,
+                rain_mm REAL, anomaly INTEGER
+            )
+        """)
+        connection.executemany(
+            "INSERT INTO runway_data VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (datetime.now(timezone.utc).isoformat(), "FL-001", "A320", 1,
+                 0, 0, 0, 0, 0, None, None, 0, 0),
+                (datetime.now(timezone.utc).isoformat(), "FL-002", "E190", 2,
+                 0, None, None, None, None, None, None, None, None),
+            ],
+        )
+    websocket.load_data = database.load_data
+    print(json.dumps(asyncio.run(websocket.manager._build_live_update()), allow_nan=False))
+`;
+  const payload = JSON.parse(execFileSync(
+    process.env.PYTHON || 'python3',
+    ['-c', backendScript],
+    {
+      cwd: fileURLToPath(new URL('../', import.meta.url)),
+      encoding: 'utf8',
+    },
+  ));
+
+  const manager = new RealtimeManager();
+  manager._onMessage({ data: JSON.stringify(payload) });
+
+  assert.equal(payload.type, 'live_update');
+  assert.equal(payload.kpis.flights, 2);
+  assert.equal(payload.kpis.avg_stress, 0);
+  assert.equal(payload.kpis.avg_rubber, 0);
+  assert.equal(payload.zones['1'].avg_stress, 0);
+  assert.equal(payload.zones['2'].status, 'NO_DATA');
+  assert.equal(payload.zones['2'].avg_stress, null);
+  assert.equal(document.getElementById('kpi-flights').textContent, '002');
+  assert.equal(document.getElementById('kpi-stress').textContent, '0.0');
+  assert.equal(document.getElementById('kpi-rubber').textContent, '0.0');
+  assert.equal(zoneCards[0].classList.contains('normal'), true);
+  assert.equal(zoneCards[0].querySelector('.zone-value').textContent, '0.0%');
+  assert.equal(zoneCards[1].classList.contains('no-data'), true);
+  assert.equal(zoneCards[1].querySelector('.zone-value').textContent, 'N/A');
+  assert.equal(manager.hasLiveUpdate, true);
+  assert.equal(
+    document.getElementById('last-update').textContent,
+    new Date(payload.timestamp).toLocaleTimeString(),
+  );
 });
 
 test.after(() => {

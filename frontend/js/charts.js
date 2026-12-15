@@ -78,6 +78,22 @@ const defaultOptions = {
   },
 };
 
+function renderChart(canvas, config) {
+  const existingChart = Chart.getChart(canvas);
+  if (existingChart && existingChart.config.type === config.type) {
+    existingChart.data = config.data;
+    existingChart.options = config.options;
+    existingChart.update();
+    return existingChart;
+  }
+
+  if (existingChart) {
+    existingChart.destroy();
+  }
+
+  return new Chart(canvas, config);
+}
+
 /**
  * Build stress time series chart
  * @param {string} canvasId - Canvas element ID
@@ -107,7 +123,7 @@ export function buildStressTimeChart(canvasId, data) {
     tension: 0.4,
   }));
 
-  return new Chart(ctx, {
+  return renderChart(ctx, {
     type: 'line',
     data: data,
     options: {
@@ -141,7 +157,7 @@ export function buildRubberDepthChart(canvasId, data) {
 
   if (!data.datasets) data.datasets = [];
 
-  return new Chart(ctx, {
+  return renderChart(ctx, {
     type: 'bar',
     data: {
       labels: data.labels || [],
@@ -185,7 +201,7 @@ export function buildAlertSeverityPie(canvasId, data) {
 
   const total = data.critical + data.high + data.medium + data.normal;
 
-  return new Chart(ctx, {
+  return renderChart(ctx, {
     type: 'doughnut',
     data: {
       labels: ['Critical', 'High', 'Medium', 'Normal'],
@@ -246,7 +262,7 @@ export function buildFODTrendChart(canvasId, data) {
     pointBackgroundColor: COLORS.amber,
   }));
 
-  return new Chart(ctx, {
+  return renderChart(ctx, {
     type: 'line',
     data: data,
     options: {
@@ -270,7 +286,7 @@ export function buildAircraftImpactChart(canvasId, data) {
   const ctx = document.getElementById(canvasId);
   if (!ctx) return null;
 
-  return new Chart(ctx, {
+  return renderChart(ctx, {
     type: 'bar',
     data: {
       labels: data.labels || [],
@@ -407,7 +423,7 @@ export function buildAlertsZoneChart(canvasId, data) {
   const ctx = document.getElementById(canvasId);
   if (!ctx) return null;
 
-  return new Chart(ctx, {
+  return renderChart(ctx, {
     type: 'bar',
     data: {
       labels: data.labels || [],
