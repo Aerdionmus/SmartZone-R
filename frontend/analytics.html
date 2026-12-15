@@ -108,7 +108,7 @@
             <option>B787</option>
           </select>
           <button onclick="applyFilters()" style="margin-left: auto; padding: 4px 12px; border: 2px solid #c8a800; background: transparent; color: #c8a800; cursor: pointer;">APPLY</button>
-          <button onclick="exportToCSV()" style="padding: 4px 12px; border: 2px solid #3a3820; background: transparent; color: #a09870; cursor: pointer;">EXPORT CSV</button>
+          <button id="export-csv-button" hidden onclick="exportToCSV()" style="padding: 4px 12px; border: 2px solid #3a3820; background: transparent; color: #a09870; cursor: pointer;">EXPORT CSV</button>
         </div>
       </div>
     </div>
@@ -186,6 +186,7 @@
   <script type="module">
     import * as api from './js/api.js';
     import * as charts from './js/charts.js';
+    import { updateFlightExportVisibility } from './js/uiPermissions.js';
 
     setInterval(() => {
       const now = new Date();
@@ -321,10 +322,16 @@
 
     // Load user info
     function loadUserInfo() {
+      const token = sessionStorage.getItem('auth_token');
       const username = sessionStorage.getItem('auth_username') || 'User';
       const role = sessionStorage.getItem('auth_role') || 'viewer';
       document.getElementById('user-name').textContent = username.toUpperCase();
       document.getElementById('user-role').textContent = role.toUpperCase();
+      updateFlightExportVisibility(
+        document.getElementById('export-csv-button'),
+        role,
+        token,
+      );
     }
 
     // Logout function

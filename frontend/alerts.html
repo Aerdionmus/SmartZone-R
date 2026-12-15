@@ -12,10 +12,6 @@
     .logout-btn { padding: 6px 12px; border: 2px solid #c8a800; background: transparent; color: #c8a800; font-family: 'B612 Mono', monospace; font-size: 10px; font-weight: 700; text-transform: uppercase; cursor: pointer; transition: all 0.2s; }
     .logout-btn:hover { background: #c8a800; color: #1a1a0e; }
     .alert-kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 8px; }
-    .threshold-row { display: flex; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px solid #2a2820; }
-    .threshold-label { min-width: 100px; color: #a09870; font-size: 11px; text-transform: uppercase; }
-    .threshold-input { width: 80px; border: 2px solid #3a3820; background: #0e0e06; padding: 4px; color: #c8a800; font-family: 'B612 Mono'; }
-    .threshold-unit { color: #a09870; font-size: 10px; }
   </style>
   <script>
     window.addEventListener('DOMContentLoaded', () => {
@@ -81,27 +77,7 @@
     <div class="panel">
       <div class="panel-header"><span class="panel-title">THRESHOLD CONFIGURATION</span></div>
       <div class="panel-content">
-        <div class="threshold-row">
-          <div class="threshold-label">STRESS</div>
-          <input type="number" class="threshold-input" value="85" min="0" max="100">
-          <span class="threshold-unit">% MAX</span>
-          <button onclick="applyThresholds()" style="margin-left: auto; padding: 4px 12px; border: 2px solid #c8a800; background: transparent; color: #c8a800; cursor: pointer;">APPLY</button>
-        </div>
-        <div class="threshold-row">
-          <div class="threshold-label">RUBBER</div>
-          <input type="number" class="threshold-input" value="5" min="0" max="20">
-          <span class="threshold-unit">MM</span>
-        </div>
-        <div class="threshold-row">
-          <div class="threshold-label">CRACKS</div>
-          <input type="number" class="threshold-input" value="10" min="0" max="50">
-          <span class="threshold-unit">MM</span>
-        </div>
-        <div class="threshold-row">
-          <div class="threshold-label">WATER</div>
-          <input type="number" class="threshold-input" value="3" min="0" max="20">
-          <span class="threshold-unit">MM</span>
-        </div>
+        <p>Threshold configuration is currently unavailable.</p>
       </div>
     </div>
 
@@ -256,11 +232,6 @@ Database: ${status?.db_connected ? 'OK' : 'ERROR'}
         console.error('Error loading airport code:', error);
       }
     }
-
-    window.applyThresholds = function() {
-      alert('Thresholds updated');
-      loadAlerts();
-    };
 
     loadAirportCode();
     loadAlerts();
