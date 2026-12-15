@@ -14,8 +14,17 @@ load_dotenv()
 
 # Configuration
 JWT_SECRET = os.getenv("JWT_SECRET")
-if not JWT_SECRET:
-    raise ValueError("JWT_SECRET must be set in .env file")
+JWT_SECRET_PLACEHOLDERS = {
+    "change_this_in_production",
+    "your-super-secret-key-min-32-chars",
+}
+if (
+    not JWT_SECRET
+    or JWT_SECRET != JWT_SECRET.strip()
+    or len(JWT_SECRET) < 32
+    or JWT_SECRET in JWT_SECRET_PLACEHOLDERS
+):
+    raise ValueError("JWT_SECRET must be a non-placeholder secret of at least 32 characters")
 
 JWT_EXPIRY_HOURS = 8
 REFRESH_WINDOW_HOURS = 1
@@ -24,6 +33,28 @@ REFRESH_WINDOW_HOURS = 1
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
 MAINTENANCE_PASSWORD = os.getenv("MAINTENANCE_PASSWORD")
 VIEWER_PASSWORD = os.getenv("VIEWER_PASSWORD")
+
+ROLE_PASSWORDS = {
+    "ADMIN_PASSWORD": ADMIN_PASSWORD,
+    "MAINTENANCE_PASSWORD": MAINTENANCE_PASSWORD,
+    "VIEWER_PASSWORD": VIEWER_PASSWORD,
+}
+ROLE_PASSWORD_PLACEHOLDERS = {
+    "ADMIN_PASSWORD": "secure_admin_password",
+    "MAINTENANCE_PASSWORD": "secure_maintenance_password",
+    "VIEWER_PASSWORD": "secure_viewer_password",
+}
+
+if any(
+    not password
+    or not password.strip()
+    or password == ROLE_PASSWORD_PLACEHOLDERS[name]
+    for name, password in ROLE_PASSWORDS.items()
+):
+    raise ValueError(
+        "ADMIN_PASSWORD, MAINTENANCE_PASSWORD, and VIEWER_PASSWORD "
+        "must be set to non-empty, non-placeholder values"
+    )
 
 # Role definitions
 ROLES = {

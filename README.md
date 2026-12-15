@@ -64,8 +64,11 @@ python software/simulator/generator.py --days 7 --output both
 
 ### 4. **Run Backend**
 ```bash
-cd software && python -c "from backend.main import app; import uvicorn; uvicorn.run(app, host='0.0.0.0', port=8000)"
+cd software && python -c "from backend.main import app; import uvicorn; uvicorn.run(app, host='127.0.0.1', port=8000)"
 ```
+
+The direct server binds to loopback. For remote access, place it behind a
+TLS-terminating reverse proxy and do not expose the HTTP listener directly.
 
 ### 5. **Access Dashboard**
 - Open browser: **http://localhost:8000**
@@ -186,12 +189,13 @@ POST   /api/hardware/reconnect    → admin only
 
 ```env
 # JWT Configuration
-JWT_SECRET=your-super-secret-key-min-32-chars
+# Generate with: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+JWT_SECRET=
 
 # Role Passwords (use strong values)
-ADMIN_PASSWORD=secure_admin_password
-MAINTENANCE_PASSWORD=secure_maintenance_password
-VIEWER_PASSWORD=secure_viewer_password
+ADMIN_PASSWORD=
+MAINTENANCE_PASSWORD=
+VIEWER_PASSWORD=
 
 # Hardware
 SERIAL_PORT=/dev/ttyUSB0     # ESP32 port (Windows: COM3, etc.)

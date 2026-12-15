@@ -174,6 +174,17 @@ async def hardware_status(current_user: dict = Depends(require_role("admin", "ma
 # Determine frontend path
 frontend_path = os.path.join(os.path.dirname(__file__), "..", "frontend")
 frontend_dir = Path(frontend_path)
+frontend_root = frontend_dir.resolve()
+
+
+def resolve_frontend_file(path: Path) -> Optional[Path]:
+    """Resolve a requested frontend path while preventing root escapes."""
+    candidate = (frontend_root / path).resolve()
+    try:
+        candidate.relative_to(frontend_root)
+    except ValueError:
+        return None
+    return candidate
 
 # Serve index.html at root
 @app.get("/")
@@ -206,18 +217,18 @@ async def serve_frontend(path: str):
         return {"error": "WebSocket endpoint not found"}
     
     # Try exact file first
-    file_path = frontend_dir / path
-    if file_path.exists() and file_path.is_file():
+    file_path = resolve_frontend_file(Path(path))
+    if file_path is not None and file_path.is_file():
         return FileResponse(file_path)
     
     # Try with .html
-    html_path = frontend_dir / f"{path}.html"
-    if html_path.exists() and html_path.is_file():
+    html_path = resolve_frontend_file(Path(f"{path}.html"))
+    if html_path is not None and html_path.is_file():
         return FileResponse(html_path, media_type="text/html")
     
     # Default to index.html for unknown routes
-    index_path = frontend_dir / "index.html"
-    if index_path.exists():
+    index_path = resolve_frontend_file(Path("index.html"))
+    if index_path is not None and index_path.is_file():
         return FileResponse(index_path, media_type="text/html")
     
     return {"error": "File not found"}
@@ -227,7 +238,7 @@ if __name__ == "__main__":
     import uvicorn
     uvicorn.run(
         "main:app",
-        host="0.0.0.0",
+        host="127.0.0.1",
         port=8000,
         reload=True,
         log_level="info"
