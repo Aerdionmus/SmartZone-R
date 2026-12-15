@@ -34,7 +34,7 @@ class RealtimeManager {
         const host = window.location.host;
         const url = `${protocol}//${host}/ws/live?token=${encodeURIComponent(token)}`;
 
-        console.log('Connecting to WebSocket:', url);
+        console.log('Connecting to WebSocket');
 
         try {
             this.ws = new WebSocket(url);
@@ -43,7 +43,7 @@ class RealtimeManager {
             this.ws.onerror = (event) => this._onError(event);
             this.ws.onclose = () => this._onClose();
         } catch (err) {
-            console.error('WebSocket connection error:', err);
+            console.error('WebSocket connection failed');
             this._scheduleReconnect();
         }
     }
@@ -100,7 +100,7 @@ class RealtimeManager {
      * Handle WebSocket error
      */
     _onError(event) {
-        console.error('WebSocket error:', event);
+        console.error('WebSocket error');
         this._updateConnectionStatus(false);
     }
 
@@ -301,11 +301,11 @@ class RealtimeManager {
                 if (connected) {
                     indicator?.classList.add('connected');
                     indicator?.classList.remove('disconnected');
-                    text?.textContent = 'LIVE';
+                    if (text) text.textContent = 'LIVE';
                 } else {
                     indicator?.classList.remove('connected');
                     indicator?.classList.add('disconnected');
-                    text?.textContent = 'OFFLINE';
+                    if (text) text.textContent = 'OFFLINE';
                 }
             }
         } catch (err) {

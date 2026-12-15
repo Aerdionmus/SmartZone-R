@@ -6,6 +6,7 @@ JWT-based RBAC with role-based endpoint protection
 import jwt
 import os
 from datetime import datetime, timedelta
+from typing import Optional
 from fastapi import Depends, HTTPException, status, Request
 from dotenv import load_dotenv
 
@@ -61,6 +62,12 @@ ROLES = {
     "maintenance": ["read", "download", "hardware_read"],
     "viewer": ["read"],
 }
+
+
+def role_has_permission(role: Optional[str], permission: str) -> bool:
+    """Return whether a role has a permission in the centralized role map."""
+    return isinstance(role, str) and permission in ROLES.get(role, [])
+
 
 class AuthToken:
     """JWT token management"""
@@ -201,8 +208,7 @@ def require_permission(permission: str):
     async def check_permission(
         current_user: dict = Depends(get_current_user),
     ) -> dict:
-        role_permissions = ROLES.get(current_user["role"], [])
-        if permission not in role_permissions:
+        if not role_has_permission(current_user["role"], permission):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Role '{current_user['role']}' does not have permission '{permission}'",

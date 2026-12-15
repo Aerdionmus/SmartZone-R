@@ -8,7 +8,7 @@ import json
 import logging
 from typing import Set, Optional
 from datetime import datetime
-from fastapi import WebSocket, WebSocketDisconnect, status
+from fastapi import HTTPException, WebSocket, WebSocketDisconnect, status
 from database import get_db_connection, execute_query
 
 logger = logging.getLogger(__name__)
@@ -199,16 +199,33 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
-async def websocket_endpoint(websocket: WebSocket, token: str):
+async def websocket_endpoint(websocket: WebSocket, token: Optional[str]):
     """WebSocket endpoint with token authentication"""
-    from auth import AuthToken
+    from auth import AuthToken, role_has_permission
 
-    # Verify token before accepting connection
+    if not token:
+        await websocket.close(
+            code=status.WS_1008_POLICY_VIOLATION,
+            reason="Missing token",
+        )
+        return
+
     try:
         payload = AuthToken.verify_token(token)
-    except Exception as e:
-        logger.warning(f"WebSocket auth failed: {e}")
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token")
+    except HTTPException as error:
+        logger.warning("WebSocket authentication failed: %s", error.detail)
+        await websocket.close(
+            code=status.WS_1008_POLICY_VIOLATION,
+            reason="Invalid or expired token",
+        )
+        return
+
+    if not role_has_permission(payload.get("role"), "read"):
+        logger.warning("WebSocket authorization failed: read permission required")
+        await websocket.close(
+            code=status.WS_1008_POLICY_VIOLATION,
+            reason="Insufficient permission",
+        )
         return
 
     # Accept connection
