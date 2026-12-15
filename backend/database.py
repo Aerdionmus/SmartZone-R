@@ -5,25 +5,184 @@ Handles data loading from SQLite/CSV and data validation.
 
 import sqlite3
 import pandas as pd
-import os
 import logging
+import os
 from pathlib import Path
-from dotenv import load_dotenv
-from datetime import datetime, timedelta
+from typing import Any, Dict, Optional, Union
+
+if __package__:
+    from .config import CSV_PATH, DB_PATH
+else:
+    from config import CSV_PATH, DB_PATH
 
 # Setup logging
 logger = logging.getLogger(__name__)
 
-load_dotenv()
 
-DB_PATH = os.getenv("DB_PATH", "../software/data/smartzone_r.db")
-CSV_PATH = os.getenv("CSV_PATH", "../software/data/runway_data.csv")
+class TelemetryIdentityConflictError(sqlite3.IntegrityError):
+    """A telemetry identity was reused for a different serialized packet."""
 
-# Ensure absolute paths
-if not os.path.isabs(DB_PATH):
-    DB_PATH = os.path.join(os.path.dirname(__file__), DB_PATH)
-if not os.path.isabs(CSV_PATH):
-    CSV_PATH = os.path.join(os.path.dirname(__file__), CSV_PATH)
+
+SENSOR_TELEMETRY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sensor_telemetry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL CHECK (length(trim(device_id)) BETWEEN 1 AND 128),
+    boot_id TEXT NOT NULL CHECK (length(trim(boot_id)) BETWEEN 1 AND 128),
+    sequence INTEGER NOT NULL
+        CHECK (typeof(sequence) = 'integer' AND sequence >= 0),
+    zone_id INTEGER NOT NULL
+        CHECK (typeof(zone_id) = 'integer' AND zone_id > 0),
+    schema_version INTEGER NOT NULL
+        CHECK (typeof(schema_version) = 'integer' AND schema_version = 1),
+    device_uptime_ms INTEGER NOT NULL
+        CHECK (typeof(device_uptime_ms) = 'integer' AND device_uptime_ms >= 0),
+    received_at_utc TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source = 'physical'),
+    temperature_c REAL,
+    temperature_valid INTEGER NOT NULL
+        CHECK (typeof(temperature_valid) = 'integer' AND temperature_valid IN (0, 1)),
+    humidity_pct REAL,
+    humidity_valid INTEGER NOT NULL
+        CHECK (typeof(humidity_valid) = 'integer' AND humidity_valid IN (0, 1)),
+    ultrasonic_distance_mm REAL,
+    ultrasonic_distance_valid INTEGER NOT NULL
+        CHECK (typeof(ultrasonic_distance_valid) = 'integer'
+               AND ultrasonic_distance_valid IN (0, 1)),
+    stress_adc_raw INTEGER,
+    stress_adc_valid INTEGER NOT NULL
+        CHECK (typeof(stress_adc_valid) = 'integer' AND stress_adc_valid IN (0, 1)),
+    raw_payload TEXT NOT NULL,
+    UNIQUE (device_id, boot_id, sequence),
+    CHECK (
+        (temperature_valid = 1 AND typeof(temperature_c) IN ('integer', 'real')
+         AND temperature_c BETWEEN -40 AND 80)
+        OR (temperature_valid = 0 AND temperature_c IS NULL)
+    ),
+    CHECK (
+        (humidity_valid = 1 AND typeof(humidity_pct) IN ('integer', 'real')
+         AND humidity_pct BETWEEN 0 AND 100)
+        OR (humidity_valid = 0 AND humidity_pct IS NULL)
+    ),
+    CHECK (
+        (ultrasonic_distance_valid = 1
+         AND typeof(ultrasonic_distance_mm) IN ('integer', 'real')
+         AND ultrasonic_distance_mm BETWEEN 20 AND 4000)
+        OR (ultrasonic_distance_valid = 0 AND ultrasonic_distance_mm IS NULL)
+    ),
+    CHECK (
+        (stress_adc_valid = 1 AND typeof(stress_adc_raw) = 'integer'
+         AND stress_adc_raw BETWEEN 0 AND 4095)
+        OR (stress_adc_valid = 0 AND stress_adc_raw IS NULL)
+    )
+)
+"""
+
+
+def _is_telemetry_identity_violation(error: sqlite3.IntegrityError) -> bool:
+    error_code = getattr(error, "sqlite_errorcode", None)
+    if error_code is not None:
+        return error_code == getattr(sqlite3, "SQLITE_CONSTRAINT_UNIQUE", 2067)
+    return str(error) == (
+        "UNIQUE constraint failed: "
+        "sensor_telemetry.device_id, sensor_telemetry.boot_id, "
+        "sensor_telemetry.sequence"
+    )
+
+
+def initialize_database(
+    db_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """Create telemetry storage without changing existing tables or records."""
+    path = Path(db_path) if db_path is not None else DB_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    try:
+        with conn:
+            conn.execute(SENSOR_TELEMETRY_SCHEMA)
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sensor_telemetry_received
+                ON sensor_telemetry (received_at_utc)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sensor_telemetry_zone_received
+                ON sensor_telemetry (zone_id, received_at_utc)
+                """
+            )
+    finally:
+        conn.close()
+
+
+def insert_sensor_telemetry(
+    record: Dict[str, Any],
+    db_path: Optional[Union[str, Path]] = None,
+) -> bool:
+    """Insert a validated physical reading; return False for a duplicate."""
+    path = Path(db_path) if db_path is not None else DB_PATH
+    values = (
+        record["device_id"],
+        record["boot_id"],
+        record["sequence"],
+        record["zone_id"],
+        record["schema_version"],
+        record["device_uptime_ms"],
+        record["received_at_utc"],
+        record["source"],
+        record["temperature_c"],
+        int(record["temperature_valid"]),
+        record["humidity_pct"],
+        int(record["humidity_valid"]),
+        record["ultrasonic_distance_mm"],
+        int(record["ultrasonic_distance_valid"]),
+        record["stress_adc_raw"],
+        int(record["stress_adc_valid"]),
+        record["raw_payload"],
+    )
+    statement = """
+        INSERT INTO sensor_telemetry (
+            device_id, boot_id, sequence, zone_id, schema_version,
+            device_uptime_ms, received_at_utc, source,
+            temperature_c, temperature_valid, humidity_pct, humidity_valid,
+            ultrasonic_distance_mm, ultrasonic_distance_valid,
+            stress_adc_raw, stress_adc_valid, raw_payload
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(statement, values)
+        conn.commit()
+        return True
+    except sqlite3.IntegrityError as exc:
+        conn.rollback()
+        if not _is_telemetry_identity_violation(exc):
+            raise
+
+        existing = conn.execute(
+            """
+            SELECT raw_payload FROM sensor_telemetry
+            WHERE device_id = ? AND boot_id = ? AND sequence = ?
+            """,
+            values[:3],
+        ).fetchone()
+        if existing and existing[0] == record["raw_payload"]:
+            logger.info(
+                "Ignoring duplicate telemetry from %s boot %s sequence %s",
+                record["device_id"],
+                record["boot_id"],
+                record["sequence"],
+            )
+            return False
+        if existing:
+            raise TelemetryIdentityConflictError(
+                "Telemetry identity "
+                f"({record['device_id']}, {record['boot_id']}, "
+                f"{record['sequence']}) was reused with a different payload"
+            ) from exc
+        raise
+    finally:
+        conn.close()
 
 
 def load_data() -> pd.DataFrame:

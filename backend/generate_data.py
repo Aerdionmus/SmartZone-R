@@ -8,15 +8,19 @@ import sqlite3
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
-import os
-from pathlib import Path
 import logging
+
+if __package__:
+    from .config import DB_PATH
+    from .database import initialize_database
+else:
+    from config import DB_PATH
+    from database import initialize_database
 
 logger = logging.getLogger(__name__)
 
 # Configuration
 AIRPORT_CODE = "MAA"  # Chennai airport
-DB_PATH = os.path.join(os.path.dirname(__file__), "smartzone_r.db")
 NUM_FLIGHTS = 150  # Realistic daily flight count
 NUM_ZONES = 10
 
@@ -39,35 +43,31 @@ def generate_flight_id():
 
 # Create database schema
 def create_database():
+    initialize_database(DB_PATH)
     conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    
-    # Drop existing table if present
-    cursor.execute("DROP TABLE IF EXISTS runway_data")
-    
-    # Create table with proper schema
-    cursor.execute("""
-        CREATE TABLE runway_data (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL,
-            flight_id TEXT NOT NULL,
-            aircraft TEXT NOT NULL,
-            zone INTEGER NOT NULL,
-            rubber_mm REAL NOT NULL,
-            cracks_mm REAL NOT NULL,
-            water_mm REAL NOT NULL,
-            stress REAL NOT NULL,
-            fod_weight_g REAL NOT NULL,
-            temperature_C REAL NOT NULL,
-            humidity_pct REAL NOT NULL,
-            rain_mm REAL NOT NULL,
-            anomaly INTEGER NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS runway_data (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                flight_id TEXT NOT NULL,
+                aircraft TEXT NOT NULL,
+                zone INTEGER NOT NULL,
+                rubber_mm REAL NOT NULL,
+                cracks_mm REAL NOT NULL,
+                water_mm REAL NOT NULL,
+                stress REAL NOT NULL,
+                fod_weight_g REAL NOT NULL,
+                temperature_C REAL NOT NULL,
+                humidity_pct REAL NOT NULL,
+                rain_mm REAL NOT NULL,
+                anomaly INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.commit()
+    finally:
+        conn.close()
     logger.info(f"Database created: {DB_PATH}")
 
 # Generate realistic runway data
