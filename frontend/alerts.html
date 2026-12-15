@@ -162,8 +162,10 @@
           document.getElementById('kpi-crit').textContent = summary.critical;
           document.getElementById('kpi-high').textContent = summary.high;
           document.getElementById('kpi-med').textContent = summary.medium;
-          document.getElementById('kpi-total').textContent = summary.total;
-          document.getElementById('alert-count').textContent = summary.critical + ' CRITICAL';
+          if (!window.realtimeManager?.hasLiveUpdate) {
+            document.getElementById('kpi-total').textContent = summary.total;
+            document.getElementById('alert-count').textContent = summary.total + ' ACTIVE';
+          }
         }
 
         const tbody = document.getElementById('alerts-table');
@@ -246,17 +248,17 @@ Database: ${status?.db_connected ? 'OK' : 'ERROR'}
     }
 
     // Logout function
-    function logout() {
+    window.logout = function() {
       if (confirm('Log out of SmartZone-R?')) {
         sessionStorage.removeItem('auth_token');
         sessionStorage.removeItem('auth_username');
         sessionStorage.removeItem('auth_role');
         window.location.href = '/login';
       }
-    }
+    };
 
     loadUserInfo();
   </script>
-  <script src="js/realtime.js"></script>
+  <script type="module" src="js/realtime.js"></script>
 </body>
 </html>

@@ -97,31 +97,31 @@
           <div class="zone-metrics">
             <div class="metric-box">
               <div class="metric-label">STRESS</div>
-              <div class="metric-value" id="m-stress">--</div>
+              <div class="metric-value" id="m-stress">N/A</div>
               <div style="font-size: 9px; color: #a09870;">%</div>
             </div>
             <div class="metric-box">
               <div class="metric-label">RUBBER</div>
-              <div class="metric-value" id="m-rubber">--</div>
+              <div class="metric-value" id="m-rubber">N/A</div>
               <div style="font-size: 9px; color: #a09870;">MM</div>
             </div>
             <div class="metric-box">
               <div class="metric-label">CRACKS</div>
-              <div class="metric-value" id="m-cracks">--</div>
+              <div class="metric-value" id="m-cracks">N/A</div>
               <div style="font-size: 9px; color: #a09870;">MM</div>
             </div>
             <div class="metric-box">
               <div class="metric-label">WATER</div>
-              <div class="metric-value" id="m-water">--</div>
+              <div class="metric-value" id="m-water">N/A</div>
               <div style="font-size: 9px; color: #a09870;">MM</div>
             </div>
           </div>
         </div>
 
         <div style="margin-top: 12px;">
-          <div style="font-size: 10px; color: #a09870; text-transform: uppercase; margin-bottom: 4px;">FOD</div>
+          <div style="font-size: 10px; color: #a09870; text-transform: uppercase; margin-bottom: 4px;">FOD: <span id="fod-value">N/A</span></div>
           <div style="border: 2px solid #3a3820; background: #1f1f12; padding: 4px; overflow: hidden; height: 16px;">
-            <div id="fod-bar" style="background: #c8a800; height: 100%; width: 35%;"></div>
+            <div id="fod-bar" style="background: #c8a800; height: 100%; width: 0%;"></div>
           </div>
         </div>
       </div>
@@ -147,6 +147,11 @@
 
     let currentZone = new URLSearchParams(window.location.search).get('zone') || '1';
 
+    const formatMetric = (value, decimals) =>
+      typeof value === 'number' && Number.isFinite(value)
+        ? value.toFixed(decimals)
+        : 'N/A';
+
     setInterval(() => {
       const now = new Date();
       document.getElementById('header-time').textContent = 
@@ -158,11 +163,32 @@
         const flights = await api.fetchFlightsForZone(zone);
         if (flights && flights.length > 0) {
           const latest = flights[0];
-          document.getElementById('m-stress').textContent = latest.stress.toFixed(1);
-          document.getElementById('m-rubber').textContent = latest.rubber_mm.toFixed(1);
-          document.getElementById('m-cracks').textContent = latest.cracks_mm.toFixed(1);
-          document.getElementById('m-water').textContent = latest.water_mm.toFixed(1);
-          document.getElementById('fod-bar').style.width = (latest.fod_weight_g / 200 * 100) + '%';
+          if (!window.realtimeManager?.hasLiveUpdate) {
+            document.getElementById('m-stress').textContent = formatMetric(latest.stress, 1);
+            document.getElementById('m-rubber').textContent = formatMetric(latest.rubber_mm, 1);
+          }
+          document.getElementById('m-cracks').textContent = formatMetric(latest.cracks_mm, 1);
+          document.getElementById('m-water').textContent = formatMetric(latest.water_mm, 1);
+          if (typeof latest.fod_weight_g === 'number' && Number.isFinite(latest.fod_weight_g)) {
+            document.getElementById('fod-bar').style.width =
+              `${Math.min(100, Math.max(0, latest.fod_weight_g / 200 * 100))}%`;
+            document.getElementById('fod-value').textContent =
+              `${formatMetric(latest.fod_weight_g, 1)} G`;
+          } else {
+            document.getElementById('fod-bar').style.width = '0%';
+            document.getElementById('fod-value').textContent = 'N/A';
+          }
+        } else {
+          if (!window.realtimeManager?.hasLiveUpdate) {
+            ['m-stress', 'm-rubber'].forEach(id => {
+              document.getElementById(id).textContent = 'N/A';
+            });
+          }
+          ['m-cracks', 'm-water'].forEach(id => {
+            document.getElementById(id).textContent = 'N/A';
+          });
+          document.getElementById('fod-bar').style.width = '0%';
+          document.getElementById('fod-value').textContent = 'N/A';
         }
       } catch (error) {
         console.error('Error loading zone data:', error);
@@ -199,6 +225,7 @@
 
     loadAirportCode();
     initZoneTabs();
+    setInterval(() => loadZoneDetail(currentZone), 15000);
 
     // Load user info
     function loadUserInfo() {
@@ -209,17 +236,17 @@
     }
 
     // Logout function
-    function logout() {
+    window.logout = function() {
       if (confirm('Log out of SmartZone-R?')) {
         sessionStorage.removeItem('auth_token');
         sessionStorage.removeItem('auth_username');
         sessionStorage.removeItem('auth_role');
         window.location.href = '/login';
       }
-    }
+    };
 
     loadUserInfo();
   </script>
-  <script src="js/realtime.js"></script>
+  <script type="module" src="js/realtime.js"></script>
 </body>
 </html>

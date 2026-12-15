@@ -67,8 +67,8 @@
           </div>
           <div class="kpi-box">
             <div class="kpi-label">ANOMALIES</div>
-            <div class="kpi-value" id="kpi-anomaly">0.0</div>
-            <div style="font-size: 9px; color: #a09870;">%</div>
+            <div class="kpi-value" id="kpi-anomaly">0</div>
+            <div style="font-size: 9px; color: #a09870;">COUNT</div>
           </div>
           <div class="kpi-box">
             <div class="kpi-label">WORST ZONE</div>
@@ -188,6 +188,11 @@
     import * as charts from './js/charts.js';
     import { updateFlightExportVisibility } from './js/uiPermissions.js';
 
+    const formatMetric = (value, decimals) =>
+      typeof value === 'number' && Number.isFinite(value)
+        ? value.toFixed(decimals)
+        : 'N/A';
+
     setInterval(() => {
       const now = new Date();
       document.getElementById('header-time').textContent = 
@@ -225,8 +230,15 @@
 
         let csv = 'Time,Flight ID,Aircraft,Zone,Stress,Rubber,Cracks,Water,FOD,Status\n';
         flights.forEach(f => {
-          const status = f.stress > 85 ? 'CRITICAL' : f.stress > 70 ? 'HIGH' : 'OK';
-          csv += `${f.timestamp},${f.flight_id},${f.aircraft},${f.zone},${f.stress.toFixed(1)},${f.rubber_mm.toFixed(1)},${f.cracks_mm.toFixed(1)},${f.water_mm.toFixed(1)},${f.fod_weight_g.toFixed(2)},${status}\n`;
+          const hasStress = typeof f.stress === 'number' && Number.isFinite(f.stress);
+          const status = !hasStress
+            ? 'N/A'
+            : f.stress > 85
+              ? 'CRITICAL'
+              : f.stress > 70
+                ? 'HIGH'
+                : 'OK';
+          csv += `${f.timestamp},${f.flight_id},${f.aircraft},${f.zone},${formatMetric(f.stress, 1)},${formatMetric(f.rubber_mm, 1)},${formatMetric(f.cracks_mm, 1)},${formatMetric(f.water_mm, 1)},${formatMetric(f.fod_weight_g, 2)},${status}\n`;
         });
 
         const blob = new Blob([csv], { type: 'text/csv' });
@@ -250,27 +262,40 @@
         const zones = await api.fetchZones() || [];
         const flights = await api.fetchFlights() || [];
 
-        if (summary) {
-          document.getElementById('kpi-flights').textContent = summary.total_flights;
-          document.getElementById('kpi-anomaly').textContent = summary.anomaly_rate.toFixed(1);
-          document.getElementById('kpi-worst').textContent = String(summary.worst_zone).padStart(2, '0');
-          document.getElementById('kpi-stress').textContent = summary.avg_stress.toFixed(1);
-          document.getElementById('kpi-rubber').textContent = summary.avg_rubber.toFixed(1);
+        if (summary && !window.realtimeManager?.hasLiveUpdate) {
+          document.getElementById('kpi-flights').textContent =
+            Number.isFinite(summary.total_flights)
+              ? String(summary.total_flights).padStart(3, '0')
+              : 'N/A';
+          document.getElementById('kpi-anomaly').textContent =
+            String(flights.filter(flight => flight?.anomaly === 1).length);
+          document.getElementById('kpi-worst').textContent =
+            Number.isInteger(summary.worst_zone) && summary.worst_zone > 0
+              ? `Zone ${String(summary.worst_zone).padStart(2, '0')}`
+              : 'N/A';
+          document.getElementById('kpi-stress').textContent =
+            formatMetric(summary.avg_stress, 1);
+          document.getElementById('kpi-rubber').textContent =
+            formatMetric(summary.avg_rubber, 1);
         }
 
         // Risk Matrix
         const tbody = document.getElementById('risk-table');
-        tbody.innerHTML = zones.map(z => `
-          <tr>
-            <td><strong>${String(z.zone).padStart(2, '0')}</strong></td>
-            <td class="${z.avg_stress > 85 ? 'risk-high' : z.avg_stress > 70 ? 'risk-med' : ''}">${z.avg_stress.toFixed(0)}</td>
-            <td class="${z.avg_rubber > 5 ? 'risk-high' : z.avg_rubber > 3 ? 'risk-med' : ''}">${z.avg_rubber.toFixed(1)}</td>
-            <td>${z.avg_cracks.toFixed(1)}</td>
-            <td>${z.avg_water.toFixed(1)}</td>
-            <td>${z.avg_fod.toFixed(0)}</td>
-            <td style="font-weight: 700; ${z.status === 'critical' ? 'color: #ff2200;' : z.status === 'high' ? 'color: #ff6600;' : ''}">${z.status.toUpperCase()}</td>
-          </tr>
-        `).join('');
+        tbody.innerHTML = zones.map(z => {
+          const zone = z && typeof z === 'object' ? z : {};
+          const status = typeof zone.status === 'string' ? zone.status.toUpperCase() : 'N/A';
+          const stress = zone.avg_stress;
+          const rubber = zone.avg_rubber;
+          return `<tr>
+            <td><strong>${Number.isInteger(Number(zone.zone)) ? String(Number(zone.zone)).padStart(2, '0') : 'N/A'}</strong></td>
+            <td class="${Number.isFinite(stress) && stress > 85 ? 'risk-high' : Number.isFinite(stress) && stress > 70 ? 'risk-med' : ''}">${formatMetric(stress, 0)}</td>
+            <td class="${Number.isFinite(rubber) && rubber > 5 ? 'risk-high' : Number.isFinite(rubber) && rubber > 3 ? 'risk-med' : ''}">${formatMetric(rubber, 1)}</td>
+            <td>${formatMetric(zone.avg_cracks, 1)}</td>
+            <td>${formatMetric(zone.avg_water, 1)}</td>
+            <td>${formatMetric(zone.avg_fod, 0)}</td>
+            <td style="font-weight: 700; ${status === 'CRITICAL' ? 'color: #ff2200;' : status === 'HIGH' ? 'color: #ff6600;' : ''}">${status}</td>
+          </tr>`;
+        }).join('');
 
         // Charts
         const stressData = await api.fetchTimeSeries('stress');
@@ -335,17 +360,17 @@
     }
 
     // Logout function
-    function logout() {
+    window.logout = function() {
       if (confirm('Log out of SmartZone-R?')) {
         sessionStorage.removeItem('auth_token');
         sessionStorage.removeItem('auth_username');
         sessionStorage.removeItem('auth_role');
         window.location.href = '/login';
       }
-    }
+    };
 
     loadUserInfo();
   </script>
-  <script src="js/realtime.js"></script>
+  <script type="module" src="js/realtime.js"></script>
 </body>
 </html>

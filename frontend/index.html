@@ -11,9 +11,15 @@
     .zone-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; height: 300px; overflow-y: auto; }
     .zone-card { border: 2px solid #3a3820; background: #1f1f12; padding: 8px; text-align: center; }
     .zone-card.critical { border-color: #ff2200; }
+    .zone-card.high { border-color: #ff6600; }
+    .zone-card.normal { border-color: #7ab800; }
+    .zone-card.no-data { border-color: #605840; }
     .zone-number { color: #c8a800; font-size: 20px; font-weight: 700; }
+    .zone-status { font-size: 9px; font-weight: 700; }
+    .zone-status.no-data { color: #a09870; }
     .zone-stress { color: #a09870; font-size: 10px; }
     .zone-value { color: #c8a800; font-size: 14px; margin-top: 2px; }
+    .zone-card.no-data .zone-value { color: #a09870; }
     .chart-row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
     .chart-box { border: 2px solid #3a3820; background: #1f1f12; padding: 8px; }
     .chart-box canvas { max-height: 180px; }
@@ -70,19 +76,19 @@
         <div class="grid grid-4col">
           <div class="kpi-box">
             <div class="kpi-label">FLIGHTS</div>
-            <div class="kpi-value" id="kpi-flights">048</div>
+            <div class="kpi-value" id="kpi-flights">N/A</div>
           </div>
           <div class="kpi-box">
             <div class="kpi-label">ALERTS</div>
-            <div class="kpi-value status-critical" id="kpi-alerts">003</div>
+            <div class="kpi-value" id="kpi-alerts">N/A</div>
           </div>
           <div class="kpi-box">
             <div class="kpi-label">WORST ZONE</div>
-            <div class="kpi-value" id="kpi-worst">07</div>
+            <div class="kpi-value" id="kpi-worst">N/A</div>
           </div>
           <div class="kpi-box">
             <div class="kpi-label">AVG STRESS</div>
-            <div class="kpi-value" id="kpi-stress">72.4</div>
+            <div class="kpi-value" id="kpi-stress">N/A</div>
             <div style="font-size: 9px; color: #a09870; margin-top: 4px;">%</div>
           </div>
         </div>
@@ -93,7 +99,7 @@
     <div class="panel">
       <div class="panel-content" style="padding: 4px; display: flex; justify-content: space-between; font-size: 11px;">
         <span><span style="color: #7ab800;">●</span> DB: OK</span>
-        <span>LAST UPDATE: <span id="last-update">14:31:42</span></span>
+        <span>LAST UPDATE: <span id="last-update">N/A</span></span>
         <span>ZONES: <span style="color: #c8a800;">10</span></span>
         <span>RECORDS: <span style="color: #c8a800;" id="record-count">2,847</span></span>
       </div>
@@ -167,6 +173,10 @@
       <span class="footer-key">[F9:LOGOUT]</span>
     </div>
     <div class="footer-status">
+      <span class="status-item" id="ws-connection-status" aria-live="polite">
+        <span class="status-indicator critical"></span>
+        <span class="status-text">WS: OFFLINE</span>
+      </span>
       <span class="status-item"><span class="status-indicator ok"></span>DB: OK</span>
       <span class="status-item"><span style="color: #a09870;">48R ACTIVE</span></span>
     </div>
@@ -184,6 +194,16 @@
     }, 1000);
 
     // Load flight data
+    const formatMetric = (value, decimals, suffix = '') =>
+      typeof value === 'number' && Number.isFinite(value)
+        ? `${value.toFixed(decimals)}${suffix}`
+        : 'N/A';
+
+    const formatZone = value =>
+      Number.isInteger(Number(value)) && Number(value) > 0
+        ? `Zone ${String(Number(value)).padStart(2, '0')}`
+        : 'N/A';
+
     async function loadData() {
       try {
         const flights = await api.fetchFlights() || [];
@@ -196,11 +216,29 @@
           airportCodeEl.textContent = status.airport_code.toUpperCase();
         }
 
-        // Update KPIs
-        document.getElementById('kpi-flights').textContent = String(flights.length).padStart(3, '0');
-        document.getElementById('kpi-worst').textContent = String(status?.total_zones || 0).padStart(2, '0');
-        document.getElementById('kpi-stress').textContent = ((flights.length > 0 ? flights.reduce((sum, f) => sum + f.stress, 0) / flights.length : 0).toFixed(1));
-        document.getElementById('last-update').textContent = new Date().toLocaleTimeString();
+        const liveUpdateApplied = window.realtimeManager?.hasLiveUpdate;
+        if (!liveUpdateApplied) {
+          document.getElementById('kpi-flights').textContent =
+            String(flights.length).padStart(3, '0');
+          const validStress = flights
+            .map(flight => flight?.stress)
+            .filter(value => typeof value === 'number' && Number.isFinite(value));
+          const avgStress = validStress.length
+            ? validStress.reduce((sum, value) => sum + value, 0) / validStress.length
+            : null;
+          const worstZone = zones.reduce((worst, zone) =>
+            zone
+              && typeof zone.avg_stress === 'number'
+              && Number.isFinite(zone.avg_stress)
+              && (!worst || zone.avg_stress > worst.avg_stress)
+              ? zone
+              : worst,
+          null);
+          document.getElementById('kpi-worst').textContent =
+            worstZone ? formatZone(worstZone.zone) : 'N/A';
+          document.getElementById('kpi-stress').textContent = formatMetric(avgStress, 1);
+          document.getElementById('last-update').textContent = new Date().toLocaleTimeString();
+        }
 
         // Flight table
         const tbody = document.getElementById('flights-table');
@@ -210,20 +248,45 @@
             <td>${f.flight_id}</td>
             <td>${f.aircraft}</td>
             <td>${String(f.zone).padStart(2, '0')}</td>
-            <td>${f.stress.toFixed(0)}</td>
-            <td class="${f.stress > 85 ? 'status-critical' : f.stress > 70 ? 'status-high' : 'status-normal'}">${f.stress > 85 ? 'CRIT' : f.stress > 70 ? 'HIGH' : 'OK'}</td>
+            <td>${formatMetric(f.stress, 0)}</td>
+            <td class="${typeof f.stress !== 'number' || !Number.isFinite(f.stress) ? '' : f.stress > 85 ? 'status-critical' : f.stress > 70 ? 'status-high' : 'status-normal'}">${typeof f.stress !== 'number' || !Number.isFinite(f.stress) ? 'N/A' : f.stress > 85 ? 'CRIT' : f.stress > 70 ? 'HIGH' : 'OK'}</td>
           </tr>
         `).join('');
 
         // Zone grid
         const zoneDiv = document.getElementById('zone-grid');
-        zoneDiv.innerHTML = zones.map(z => `
-          <div class="zone-card ${z.status === 'critical' ? 'critical' : ''}">
-            <div class="zone-number">${String(z.zone).padStart(2, '0')}</div>
-            <div class="zone-stress">STRESS</div>
-            <div class="zone-value">${z.avg_stress.toFixed(1)}%</div>
-          </div>
-        `).join('');
+        const zoneCardsExist = Boolean(zoneDiv.querySelector('.zone-card'));
+        if (!liveUpdateApplied || !zoneCardsExist) {
+          zoneDiv.innerHTML = zones
+            .filter(zone => zone && Number.isInteger(Number(zone.zone)) && Number(zone.zone) > 0)
+            .map(zone => {
+              const candidateStatus = typeof zone.status === 'string'
+                ? zone.status.toUpperCase()
+                : '';
+              const hasStress = typeof zone.avg_stress === 'number'
+                && Number.isFinite(zone.avg_stress);
+              const statusValue = hasStress
+                && ['NORMAL', 'HIGH', 'CRITICAL'].includes(candidateStatus)
+                ? candidateStatus
+                : 'NO_DATA';
+              const statusClass = statusValue === 'NO_DATA'
+                ? 'no-data'
+                : statusValue.toLowerCase();
+              const statusText = statusValue === 'NO_DATA' ? 'NO DATA' : statusValue;
+              return `
+                <div class="zone-card ${statusClass}">
+                  <div class="zone-number">${String(zone.zone).padStart(2, '0')}</div>
+                  <div class="zone-status ${statusClass === 'no-data' ? 'no-data' : `status-${statusClass}`}">${statusText}</div>
+                  <div class="zone-stress">STRESS</div>
+                  <div class="zone-value">${formatMetric(zone.avg_stress, 1, '%')}</div>
+                </div>`;
+            }).join('');
+          if (liveUpdateApplied) {
+            window.realtimeManager?._updateZoneIndicators(
+              window.realtimeManager.latestZones || {},
+            );
+          }
+        }
 
         // Charts
         const stressData = await api.fetchTimeSeries('stress');
@@ -260,17 +323,17 @@
     }
 
     // Logout function
-    function logout() {
+    window.logout = function() {
       if (confirm('Log out of SmartZone-R?')) {
         sessionStorage.removeItem('auth_token');
         sessionStorage.removeItem('auth_username');
         sessionStorage.removeItem('auth_role');
         window.location.href = '/login';
       }
-    }
+    };
 
     loadUserInfo();
   </script>
-  <script src="js/realtime.js"></script>
+  <script type="module" src="js/realtime.js"></script>
 </body>
 </html>
