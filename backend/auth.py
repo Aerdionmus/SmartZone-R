@@ -6,8 +6,7 @@ JWT-based RBAC with role-based endpoint protection
 import jwt
 import os
 from datetime import datetime, timedelta
-from functools import wraps
-from fastapi import HTTPException, status, Request
+from fastapi import Depends, HTTPException, status, Request
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -58,8 +57,8 @@ if any(
 
 # Role definitions
 ROLES = {
-    "admin": ["read", "write", "download", "configure"],
-    "maintenance": ["read", "download"],
+    "admin": ["read", "write", "download", "configure", "hardware_read"],
+    "maintenance": ["read", "download", "hardware_read"],
     "viewer": ["read"],
 }
 
@@ -178,75 +177,36 @@ class Authentication:
         return parts[1]
 
 
-def require_auth(required_role: str = None):
-    """Decorator to protect FastAPI endpoints with auth"""
-
-    def decorator(func):
-        @wraps(func)
-        async def wrapper(*args, request: Request = None, **kwargs):
-            try:
-                # Get token from header
-                token = Authentication.get_token_from_header(request)
-
-                # Verify token
-                payload = AuthToken.verify_token(token)
-                user_role = payload.get("role")
-
-                # Check role permissions
-                if required_role and required_role not in ROLES.get(user_role, []):
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail=f"Role '{user_role}' does not have permission",
-                    )
-
-                # Inject user info into kwargs
-                kwargs["current_user"] = {
-                    "username": payload.get("username"),
-                    "role": user_role,
-                }
-
-                return await func(*args, request=request, **kwargs)
-
-            except HTTPException:
-                raise
-
-        return wrapper
-
-    return decorator
+async def get_current_user(request: Request) -> dict:
+    """Extract and verify the current user from a Bearer token."""
+    token = Authentication.get_token_from_header(request)
+    payload = AuthToken.verify_token(token)
+    return {
+        "username": payload.get("username"),
+        "role": payload.get("role"),
+        "token": token,
+    }
 
 
-def require_auth_sync(required_role: str = None):
-    """Decorator for sync functions (non-async)"""
+def require_permission(permission: str):
+    """Create a dependency that requires a permission granted by ROLES."""
+    available_permissions = {
+        granted_permission
+        for role_permissions in ROLES.values()
+        for granted_permission in role_permissions
+    }
+    if permission not in available_permissions:
+        raise ValueError(f"Unknown permission: {permission}")
 
-    def decorator(func):
-        @wraps(func)
-        def wrapper(*args, request: Request = None, **kwargs):
-            try:
-                # Get token from header
-                token = Authentication.get_token_from_header(request)
+    async def check_permission(
+        current_user: dict = Depends(get_current_user),
+    ) -> dict:
+        role_permissions = ROLES.get(current_user["role"], [])
+        if permission not in role_permissions:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Role '{current_user['role']}' does not have permission '{permission}'",
+            )
+        return current_user
 
-                # Verify token
-                payload = AuthToken.verify_token(token)
-                user_role = payload.get("role")
-
-                # Check role permissions
-                if required_role and required_role not in ROLES.get(user_role, []):
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail=f"Role '{user_role}' does not have permission",
-                    )
-
-                # Inject user info into kwargs
-                kwargs["current_user"] = {
-                    "username": payload.get("username"),
-                    "role": user_role,
-                }
-
-                return func(*args, request=request, **kwargs)
-
-            except HTTPException:
-                raise
-
-        return wrapper
-
-    return decorator
+    return check_permission

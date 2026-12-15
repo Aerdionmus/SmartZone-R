@@ -7,7 +7,7 @@ import os
 import sys
 import logging
 from typing import Optional
-from fastapi import FastAPI, WebSocket, Query, Body, Depends, HTTPException, status, Request
+from fastapi import FastAPI, WebSocket, Query, Body, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pathlib import Path
@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from routes import status, flights, analytics, alerts
 from serial_listener import start_serial_listener, stop_serial_listener, get_listener_status
-from auth import Authentication, AuthToken
+from auth import Authentication, AuthToken, get_current_user, require_permission
 from websocket import websocket_endpoint, start_websocket_broadcaster, stop_websocket_broadcaster
 
 # Pydantic models for request/response validation
@@ -35,31 +35,6 @@ class LoginRequest(BaseModel):
 
 class RefreshRequest(BaseModel):
     access_token: str
-
-# Role-based access control dependency
-async def get_current_user(request: Request):
-    """Extract and verify JWT token from request."""
-    try:
-        token = Authentication.get_token_from_header(request)
-        payload = AuthToken.verify_token(token)
-        return {
-            "username": payload.get("username"),
-            "role": payload.get("role"),
-            "token": token
-        }
-    except HTTPException:
-        raise
-
-def require_role(*allowed_roles: str):
-    """Dependency to enforce role-based access control."""
-    async def check_role(current_user: dict = Depends(get_current_user)):
-        if current_user["role"] not in allowed_roles:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="INSUFFICIENT CLEARANCE"
-            )
-        return current_user
-    return check_role
 
 # Create FastAPI app
 app = FastAPI(
@@ -99,19 +74,19 @@ async def shutdown_event():
 # Apply role-based access control to routers
 app.include_router(
     status.router,
-    dependencies=[Depends(require_role("admin", "maintenance"))]
+    dependencies=[Depends(require_permission("read"))]
 )
 app.include_router(
     flights.router,
-    dependencies=[Depends(require_role("viewer", "maintenance", "admin"))]
+    dependencies=[Depends(require_permission("read"))]
 )
 app.include_router(
     analytics.router,
-    dependencies=[Depends(require_role("viewer", "maintenance", "admin"))]
+    dependencies=[Depends(require_permission("read"))]
 )
 app.include_router(
     alerts.router,
-    dependencies=[Depends(require_role("viewer", "maintenance", "admin"))]
+    dependencies=[Depends(require_permission("read"))]
 )
 
 # Authentication Endpoints
@@ -160,7 +135,7 @@ async def health():
 
 # Hardware status endpoint (admin + maintenance only)
 @app.get("/api/hardware/status")
-async def hardware_status(current_user: dict = Depends(require_role("admin", "maintenance"))):
+async def hardware_status(current_user: dict = Depends(require_permission("hardware_read"))):
     """Get ESP32 serial listener status and hardware connection info."""
     status_info = get_listener_status()
     return {
