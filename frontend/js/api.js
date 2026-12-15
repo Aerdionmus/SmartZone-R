@@ -5,146 +5,118 @@
 
 // Use window.location.origin for cross-domain compatibility
 const BASE_URL = window.location.origin + '/api';
+const AUTH_SESSION_KEYS = [
+  'auth_token',
+  'auth_role',
+  'auth_username',
+  'auth_expires_at',
+];
 
-// === ERROR HANDLING ===
-function handleApiError(functionName, error) {
-  console.error(`[API Error] ${functionName}:`, error);
-  return null;
+class ApiError extends Error {
+  constructor(status) {
+    const messages = {
+      401: 'Authentication required or session expired.',
+      403: 'Access denied: insufficient permissions.',
+    };
+
+    super(messages[status] || `API request failed with HTTP ${status}.`);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = status === 401
+      ? 'unauthorized'
+      : status === 403
+        ? 'forbidden'
+        : 'http_error';
+  }
+}
+
+function clearAuthSession() {
+  AUTH_SESSION_KEYS.forEach(key => sessionStorage.removeItem(key));
+}
+
+async function requestJson(url, options = {}) {
+  const headers = new Headers(options.headers);
+  const token = sessionStorage.getItem('auth_token');
+
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const response = await fetch(url, { ...options, headers });
+  if (!response.ok) {
+    const error = new ApiError(response.status);
+    if (response.status === 401) {
+      clearAuthSession();
+      window.location.href = '/login';
+    }
+    throw error;
+  }
+
+  return response.json();
 }
 
 // === STATUS ENDPOINTS ===
 async function fetchStatus() {
-  try {
-    const response = await fetch(`${BASE_URL}/status`);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  } catch (error) {
-    return handleApiError('fetchStatus', error);
-  }
+  return requestJson(`${BASE_URL}/status`);
 }
 
 // === FLIGHTS ENDPOINTS ===
 async function fetchFlights(zone = null) {
-  try {
-    const url = zone ? `${BASE_URL}/flights?zone=${zone}` : `${BASE_URL}/flights`;
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  } catch (error) {
-    return handleApiError('fetchFlights', error);
-  }
+  const url = zone ? `${BASE_URL}/flights?zone=${zone}` : `${BASE_URL}/flights`;
+  return requestJson(url);
 }
 
 async function fetchFlightsForZone(zone) {
-  try {
-    const response = await fetch(`${BASE_URL}/flights/zone/${zone}`);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  } catch (error) {
-    return handleApiError('fetchFlightsForZone', error);
-  }
+  return requestJson(`${BASE_URL}/flights/zone/${zone}`);
 }
 
 async function fetchLatestFlight() {
-  try {
-    const response = await fetch(`${BASE_URL}/flights/latest`);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  } catch (error) {
-    return handleApiError('fetchLatestFlight', error);
-  }
+  return requestJson(`${BASE_URL}/flights/latest`);
 }
 
 // === ANALYTICS ENDPOINTS ===
 async function fetchAnalyticsSummary() {
-  try {
-    const response = await fetch(`${BASE_URL}/analytics/summary`);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  } catch (error) {
-    return handleApiError('fetchAnalyticsSummary', error);
-  }
+  return requestJson(`${BASE_URL}/analytics/summary`);
 }
 
 async function fetchZones() {
-  try {
-    const response = await fetch(`${BASE_URL}/analytics/zones`);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  } catch (error) {
-    return handleApiError('fetchZones', error);
-  }
+  return requestJson(`${BASE_URL}/analytics/zones`);
 }
 
 async function fetchTimeSeries(metric, zone = null) {
-  try {
-    const url = zone 
-      ? `${BASE_URL}/analytics/timeseries?metric=${metric}&zone=${zone}`
-      : `${BASE_URL}/analytics/timeseries?metric=${metric}`;
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  } catch (error) {
-    return handleApiError('fetchTimeSeries', error);
-  }
+  const url = zone
+    ? `${BASE_URL}/analytics/timeseries?metric=${metric}&zone=${zone}`
+    : `${BASE_URL}/analytics/timeseries?metric=${metric}`;
+  return requestJson(url);
 }
 
 async function fetchHeatmap() {
-  try {
-    const response = await fetch(`${BASE_URL}/analytics/heatmap`);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  } catch (error) {
-    return handleApiError('fetchHeatmap', error);
-  }
+  return requestJson(`${BASE_URL}/analytics/heatmap`);
 }
 
 // === ALERTS ENDPOINTS ===
 async function fetchAlerts(severity = null) {
-  try {
-    const url = severity 
-      ? `${BASE_URL}/alerts?severity=${severity}`
-      : `${BASE_URL}/alerts`;
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  } catch (error) {
-    return handleApiError('fetchAlerts', error);
-  }
+  const url = severity
+    ? `${BASE_URL}/alerts?severity=${severity}`
+    : `${BASE_URL}/alerts`;
+  return requestJson(url);
 }
 
 async function fetchCriticalAlerts() {
-  try {
-    const response = await fetch(`${BASE_URL}/alerts/critical`);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  } catch (error) {
-    return handleApiError('fetchCriticalAlerts', error);
-  }
+  return requestJson(`${BASE_URL}/alerts/critical`);
 }
 
 async function fetchAlertsSummary() {
-  try {
-    const response = await fetch(`${BASE_URL}/alerts/summary`);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  } catch (error) {
-    return handleApiError('fetchAlertsSummary', error);
-  }
+  return requestJson(`${BASE_URL}/alerts/summary`);
 }
 
 async function fetchAlertsByZone() {
-  try {
-    const response = await fetch(`${BASE_URL}/alerts/zones`);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  } catch (error) {
-    return handleApiError('fetchAlertsByZone', error);
-  }
+  return requestJson(`${BASE_URL}/alerts/zones`);
 }
 
 // === EXPORT ALL FUNCTIONS ===
 export {
+  ApiError,
   fetchStatus,
   fetchFlights,
   fetchFlightsForZone,
