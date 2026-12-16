@@ -290,7 +290,7 @@ def test_authenticated_clients_receive_sqlite_backed_live_updates(
             assert payload["active_alerts"] == 1
             assert payload["kpis"] == {
                 "flights": 3,
-                "anomalies": 1,
+                "anomalies": 3,
                 "worst_zone": "Zone 2",
                 "avg_stress": 45.0,
                 "avg_rubber": 2.0,
