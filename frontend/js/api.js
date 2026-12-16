@@ -60,6 +60,14 @@ async function fetchStatus() {
   return requestJson(`${BASE_URL}/status`);
 }
 
+async function fetchPhysicalTelemetryLatest() {
+  return requestJson(`${BASE_URL}/hardware/telemetry/latest`);
+}
+
+async function fetchPhysicalTelemetryStatus() {
+  return requestJson(`${BASE_URL}/hardware/telemetry/status`);
+}
+
 // === FLIGHTS ENDPOINTS ===
 async function fetchFlights(zone = null) {
   const url = zone ? `${BASE_URL}/flights?zone=${zone}` : `${BASE_URL}/flights`;
@@ -118,6 +126,8 @@ async function fetchAlertsByZone() {
 export {
   ApiError,
   fetchStatus,
+  fetchPhysicalTelemetryLatest,
+  fetchPhysicalTelemetryStatus,
   fetchFlights,
   fetchFlightsForZone,
   fetchLatestFlight,

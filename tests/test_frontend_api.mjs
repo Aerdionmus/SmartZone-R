@@ -58,6 +58,29 @@ test('protected API requests attach the stored Bearer token', async () => {
   );
 });
 
+test('physical telemetry API wrappers use the authenticated request helper', async () => {
+  setSession();
+  const requests = [];
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url, options });
+    return makeResponse(200, { items: [], count: 0 });
+  };
+
+  await api.fetchPhysicalTelemetryLatest();
+  await api.fetchPhysicalTelemetryStatus();
+
+  assert.deepEqual(
+    requests.map(request => request.url),
+    [
+      'https://smartzone.test/api/hardware/telemetry/latest',
+      'https://smartzone.test/api/hardware/telemetry/status',
+    ],
+  );
+  assert.ok(requests.every(request =>
+    new Headers(request.options.headers).get('Authorization')
+      === 'Bearer test-access-token'));
+});
+
 test('the public login request remains unauthenticated', async () => {
   const loginPage = await readFile(
     new URL('../frontend/login.html', import.meta.url),
@@ -108,6 +131,38 @@ test('HTTP 403 reports access denial without clearing the session', async () => 
     ['auth_expires_at', '2030-01-01T00:00:00.000Z'],
   ]);
   assert.equal(window.location.href, '');
+});
+
+test('physical telemetry wrappers preserve the shared 401 and 403 handling', async () => {
+  for (const fetchPhysicalTelemetry of [
+    api.fetchPhysicalTelemetryLatest,
+    api.fetchPhysicalTelemetryStatus,
+  ]) {
+    setSession();
+    window.location.href = '';
+    globalThis.fetch = async () => makeResponse(401);
+
+    await assert.rejects(fetchPhysicalTelemetry(), error => {
+      assert.equal(error.status, 401);
+      assert.equal(error.code, 'unauthorized');
+      return true;
+    });
+    assert.equal(session.size, 0);
+    assert.equal(window.location.href, '/login');
+
+    setSession();
+    window.location.href = '';
+    globalThis.fetch = async () => makeResponse(403);
+
+    await assert.rejects(fetchPhysicalTelemetry(), error => {
+      assert.equal(error.status, 403);
+      assert.equal(error.code, 'forbidden');
+      return true;
+    });
+    assert.equal(session.get('auth_token'), 'test-access-token');
+    assert.equal(session.get('auth_role'), 'viewer');
+    assert.equal(window.location.href, '');
+  }
 });
 
 test('other HTTP failures reject with their status instead of returning null', async () => {

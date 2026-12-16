@@ -23,6 +23,18 @@
     .chart-row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
     .chart-box { border: 2px solid #3a3820; background: #1f1f12; padding: 8px; }
     .chart-box canvas { max-height: 180px; }
+    .physical-telemetry-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; }
+    .physical-device-card { border: 2px solid #3a3820; background: #141408; padding: 8px; }
+    .physical-device-card h3 { color: #c8a800; font-size: 11px; margin-bottom: 6px; }
+    .physical-device-fields { display: grid; grid-template-columns: minmax(130px, 1fr) 1fr; gap: 4px 8px; }
+    .physical-device-fields dt { color: #a09870; }
+    .physical-device-fields dd { color: #e8e0c0; overflow-wrap: anywhere; }
+    .physical-telemetry-meta { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-bottom: 8px; color: #a09870; }
+    .physical-source-badge { border: 1px solid #c8a800; padding: 2px 6px; color: #c8a800; }
+    .physical-telemetry-panel[hidden] {
+    display: none !important;}
+    .physical-telemetry-error { color: #ff2200; margin-top: 6px; }
+    .physical-telemetry-note { color: #a09870; margin-bottom: 8px; }
     .header-right { display: flex; align-items: center; gap: 15px; }
     .user-info { font-size: 11px; color: #7ab800; text-transform: uppercase; letter-spacing: 0.5px; }
     .logout-btn { padding: 6px 12px; border: 2px solid #c8a800; background: transparent; color: #c8a800; font-family: 'B612 Mono', monospace; font-size: 10px; font-weight: 700; text-transform: uppercase; cursor: pointer; transition: all 0.2s; }
@@ -105,6 +117,28 @@
       </div>
     </div>
 
+    <!-- PHYSICAL SENSOR TELEMETRY: separate from simulated runway data -->
+    <section class="panel physical-telemetry-panel" id="physical-telemetry-panel" hidden>
+      <div class="panel-header">
+        <span class="panel-title">PHYSICAL SENSOR TELEMETRY</span>
+        <span class="physical-source-badge">PHYSICAL</span>
+      </div>
+      <div class="panel-content">
+        <p class="physical-telemetry-note">
+          Device-reported zone ID — not verified airport-zone mapping.
+        </p>
+        <div class="physical-telemetry-meta">
+          <span>LISTENER PROCESS: <span id="physical-listener-running">N/A</span></span>
+          <span>SERIAL CONNECTION: <span id="physical-serial-connection">N/A</span></span>
+          <span>FRESHNESS (LAST STATUS RESPONSE): <span id="physical-telemetry-freshness">N/A</span></span>
+        </div>
+        <p id="physical-telemetry-state" role="status" aria-live="polite">LOADING</p>
+        <p id="physical-telemetry-last-success">LAST SUCCESSFUL API RESPONSE: N/A</p>
+        <p id="physical-telemetry-error" class="physical-telemetry-error" role="alert" hidden></p>
+        <div id="physical-telemetry-devices" class="physical-telemetry-grid"></div>
+      </div>
+    </section>
+
     <!-- PANEL 3: TWO-COLUMN LAYOUT -->
     <div class="grid grid-2col" style="flex: 1;">
       <!-- LEFT: LIVE FLIGHT LOG -->
@@ -185,6 +219,7 @@
   <script type="module">
     import * as api from './js/api.js';
     import * as charts from './js/charts.js';
+    import { initializePhysicalTelemetry } from './js/physicalTelemetry.js';
 
     // Update time
     setInterval(() => {
@@ -333,6 +368,7 @@
     };
 
     loadUserInfo();
+    initializePhysicalTelemetry(api);
   </script>
   <script type="module" src="js/realtime.js"></script>
 </body>
