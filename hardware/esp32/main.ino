@@ -12,6 +12,10 @@
 #include <math.h>
 #include <stdio.h>
 
+#ifndef SZR_TELEMETRY_SOURCE
+#define SZR_TELEMETRY_SOURCE "physical"
+#endif
+
 #define DHT_PIN 4
 #define TRIG_PIN 5
 #define ECHO_PIN 18
@@ -237,7 +241,7 @@ void outputJSON(const SensorData &data) {
   doc["sequence"] = ++sequenceNumber;
   doc["zone_id"] = ZONE_ID;
   doc["device_uptime_ms"] = data.device_uptime_ms;
-  doc["source"] = "physical";
+  doc["source"] = SZR_TELEMETRY_SOURCE;
 
   JsonObject measurements = doc.createNestedObject("measurements");
 
