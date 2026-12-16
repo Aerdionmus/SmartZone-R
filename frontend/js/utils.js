@@ -9,9 +9,9 @@
  * @returns {string} Formatted timestamp
  */
 export function formatTimestamp(iso) {
-  if (!iso) return '';
-  
+  if (!iso) return 'N/A';
   const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return 'N/A';
   const opts = {
     year: 'numeric',
     month: 'short',
@@ -19,9 +19,10 @@ export function formatTimestamp(iso) {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
+    timeZone: 'UTC',
+    timeZoneName: 'short',
   };
-  
-  return date.toLocaleDateString('en-US', opts);
+  return date.toLocaleString('en-US', opts);
 }
 
 /**
@@ -30,6 +31,7 @@ export function formatTimestamp(iso) {
  * @returns {string} Formatted zone (e.g., "Zone 03")
  */
 export function formatZone(zone) {
+  if (!Number.isSafeInteger(zone) || zone <= 0) return 'N/A';
   return `Zone ${String(zone).padStart(2, '0')}`;
 }
 
@@ -62,27 +64,38 @@ export function severityColor(severity) {
 }
 
 /**
- * Determine metric status based on value and thresholds
- * @param {string} metric - Metric name
- * @param {number} value - Current value
- * @param {Object} thresholds - Threshold configuration
- * @returns {string} Severity level
+ * Format a nullable numeric metric without converting unavailable values to zero.
  */
-export function metricStatus(metric, value, thresholds = {}) {
-  const defaults = {
-    stress: { critical: 85, high: 70, medium: 50 },
-    rubber_mm: { critical: 10, high: 5, medium: 2 },
-    cracks_mm: { critical: 20, high: 10, medium: 5 },
-    water_mm: { critical: 10, high: 5, medium: 2 },
-    fod_weight_g: { critical: 100, high: 50, medium: 10 },
-  };
+export function formatNullableMetric(value, decimals = 1, unit = '') {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return 'N/A';
+  }
+  return `${value.toFixed(decimals)}${unit ? ` ${unit}` : ''}`;
+}
 
-  const limits = thresholds[metric] || defaults[metric] || defaults.stress;
+export function isValidZoneId(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0;
+  }
+  if (typeof value !== 'string' || !/^\d+$/.test(value.trim())) {
+    return false;
+  }
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0;
+}
 
-  if (value >= limits.critical) return 'critical';
-  if (value >= limits.high) return 'high';
-  if (value >= limits.medium) return 'medium';
-  return 'normal';
+export function formatUtcTimestamp(value) {
+  if (typeof value !== 'string' || value.length === 0) {
+    return 'N/A';
+  }
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) {
+    return 'N/A';
+  }
+  return date.toLocaleString(undefined, {
+    timeZone: 'UTC',
+    timeZoneName: 'short',
+  });
 }
 
 /**
@@ -324,9 +337,11 @@ export function toggleClass(elementId, className, add = true) {
 export default {
   formatTimestamp,
   formatZone,
+  formatNullableMetric,
+  isValidZoneId,
+  formatUtcTimestamp,
   severityClass,
   severityColor,
-  metricStatus,
   startClock,
   formatNumber,
   downloadCSV,

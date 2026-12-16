@@ -20,7 +20,7 @@
     });
   </script>
 </head>
-<body>
+<body data-live-kpis="false">
   <header class="header">
     <div class="header-left">
       <div class="header-title">SMARTZONE-R</div>
@@ -145,6 +145,7 @@
   <script type="module">
     import * as api from './js/api.js';
     import * as charts from './js/charts.js';
+    import * as utils from './js/utils.js';
 
     setInterval(() => {
       const now = new Date();
@@ -169,15 +170,48 @@
         }
 
         const tbody = document.getElementById('alerts-table');
-        tbody.innerHTML = alerts.slice(0, 20).map(a => `
-          <tr class="status-${a.severity}">
-            <td>${new Date(a.timestamp).toLocaleTimeString().slice(0, 5)}</td>
-            <td>${String(a.zone).padStart(2, '0')}</td>
-            <td>${a.flight_id}</td>
-            <td style="color: ${a.severity === 'critical' ? '#ff2200' : a.severity === 'high' ? '#ff6600' : '#c8a800'}; font-weight: 700;">${a.severity.toUpperCase()}</td>
-            <td>${a.reasons[0] || ''}</td>
-          </tr>
-        `).join('');
+        tbody.replaceChildren();
+        if (alerts.length === 0) {
+          const row = document.createElement('tr');
+          const cell = document.createElement('td');
+          cell.colSpan = 5;
+          cell.style.textAlign = 'center';
+          cell.style.padding = '12px';
+          cell.textContent = 'No active alerts';
+          row.appendChild(cell);
+          tbody.appendChild(row);
+        } else {
+          for (const alert of alerts.slice(0, 20)) {
+            const row = document.createElement('tr');
+            row.className = `status-${typeof alert.severity === 'string'
+              ? alert.severity
+              : 'normal'}`;
+            const values = [
+              utils.formatTimestamp(alert.timestamp),
+              utils.formatZone(alert.zone),
+              alert.flight_id ?? 'N/A',
+              alert.severity?.toUpperCase() ?? 'N/A',
+              Array.isArray(alert.reasons) && alert.reasons.length
+                ? alert.reasons.join(' | ')
+                : 'N/A',
+            ];
+            values.forEach((value, index) => {
+              const cell = document.createElement('td');
+              cell.textContent = String(value);
+              if (index === 3) {
+                cell.style.color =
+                  alert.severity === 'critical'
+                    ? '#ff2200'
+                    : alert.severity === 'high'
+                      ? '#ff6600'
+                      : '#c8a800';
+                cell.style.fontWeight = '700';
+              }
+              row.appendChild(cell);
+            });
+            tbody.appendChild(row);
+          }
+        }
 
         if (summary) {
           charts.buildAlertSeverityPie('alert-pie-chart', summary);

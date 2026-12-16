@@ -106,10 +106,33 @@ export function buildStressTimeChart(canvasId, data) {
     return null;
   }
 
-  // Ensure we have datasets array
-  if (!data.datasets) {
-    data.datasets = [];
+  if (!data || !Array.isArray(data.datasets)) {
+    data = { labels: [], datasets: [] };
   }
+
+  data.labels = Array.isArray(data.labels)
+    ? data.labels.map(label => {
+        if (typeof label !== 'string') return label;
+        const date = new Date(label);
+        return Number.isFinite(date.getTime())
+          ? date.toLocaleString(undefined, {
+              timeZone: 'UTC',
+              month: 'short',
+              day: '2-digit',
+              hour: '2-digit',
+              minute: '2-digit',
+              timeZoneName: 'short',
+            })
+          : label;
+      })
+    : [];
+  data.datasets = data.datasets.map(dataset => ({
+    ...dataset,
+    data: Array.isArray(dataset.data)
+      ? dataset.data.map(value =>
+          typeof value === 'number' && Number.isFinite(value) ? value : null)
+      : [],
+  }));
 
   // Color datasets
   data.datasets = data.datasets.map((dataset, idx) => ({
@@ -146,6 +169,10 @@ export function buildStressTimeChart(canvasId, data) {
   });
 }
 
+export function buildTimeSeriesChart(canvasId, data) {
+  return buildStressTimeChart(canvasId, data);
+}
+
 /**
  * Build rubber depth bar chart
  * @param {string} canvasId - Canvas element ID
@@ -155,7 +182,11 @@ export function buildRubberDepthChart(canvasId, data) {
   const ctx = document.getElementById(canvasId);
   if (!ctx) return null;
 
-  if (!data.datasets) data.datasets = [];
+  if (Array.isArray(data?.datasets)) {
+    return buildStressTimeChart(canvasId, data);
+  }
+
+  if (!data || !Array.isArray(data.data)) data = { labels: [], data: [] };
 
   return renderChart(ctx, {
     type: 'bar',
@@ -292,7 +323,7 @@ export function buildAircraftImpactChart(canvasId, data) {
       labels: data.labels || [],
       datasets: [
         {
-          label: 'Average Stress (%)',
+          label: data.label || 'Flight Records',
           data: data.data || [],
           backgroundColor: COLORS.amber,
           borderColor: COLORS.amber,
@@ -325,44 +356,81 @@ export function buildZoneHeatmap(containerId, data) {
   const container = document.getElementById(containerId);
   if (!container) return null;
 
-  const { zones, metrics, data: heatmapData } = data;
+  const zones = Array.isArray(data?.zones) ? data.zones : [];
+  const metrics = Array.isArray(data?.metrics) ? data.metrics : [];
+  const heatmapData = Array.isArray(data?.data) ? data.data : [];
 
-  let html = '<table class="heatmap-table">';
-  
-  // Header row
-  html += '<tr><th></th>';
+  container.replaceChildren();
+  const table = document.createElement('table');
+  table.className = 'heatmap-table';
+
+  const header = document.createElement('tr');
+  const corner = document.createElement('th');
+  header.appendChild(corner);
   zones.forEach(zone => {
-    html += `<th class="heatmap-zone-header">Zone ${String(zone).padStart(2, '0')}</th>`;
+    const headerCell = document.createElement('th');
+    headerCell.className = 'heatmap-zone-header';
+    headerCell.textContent =
+      Number.isSafeInteger(zone) && zone > 0
+        ? `Zone ${String(zone).padStart(2, '0')}`
+        : 'N/A';
+    header.appendChild(headerCell);
   });
-  html += '</tr>';
+  table.appendChild(header);
 
-  // Data rows
   heatmapData.forEach((row, metricIdx) => {
-    html += `<tr><td class="heatmap-metric-label">${metrics[metricIdx]}</td>`;
-    row.forEach(value => {
-      const percent = value || 0;
-      const color = getHeatmapColor(percent);
-      html += `<td class="heatmap-cell" style="background-color: ${color};">${percent.toFixed(1)}</td>`;
+    const tableRow = document.createElement('tr');
+    const metricLabel = document.createElement('td');
+    metricLabel.className = 'heatmap-metric-label';
+    metricLabel.textContent = typeof metrics[metricIdx] === 'string'
+      ? metrics[metricIdx]
+      : 'Unavailable';
+    tableRow.appendChild(metricLabel);
+
+    (Array.isArray(row) ? row : []).forEach(value => {
+      const cell = document.createElement('td');
+      cell.className = 'heatmap-cell';
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        cell.textContent = 'N/A';
+        cell.style.backgroundColor = '#605840';
+      } else {
+        cell.textContent = value.toFixed(1);
+        cell.style.backgroundColor =
+          getHeatmapColor(value, metricIdx, heatmapData);
+      }
+      tableRow.appendChild(cell);
     });
-    html += '</tr>';
+    table.appendChild(tableRow);
   });
 
-  html += '</table>';
-  container.innerHTML = html;
+  container.appendChild(table);
   return container;
 }
 
 /**
- * Get heatmap color based on risk percentage
- * @param {number} percent - Risk percentage (0-100)
- * @returns {string} Hex color
+ * Get a non-risk visual color for a raw heatmap value.
  */
-function getHeatmapColor(percent) {
-  if (percent >= 80) return COLORS.critical;
-  if (percent >= 60) return COLORS.amber;
-  if (percent >= 40) return COLORS.orange;
-  if (percent >= 20) return COLORS.olive;
-  return COLORS.teal;
+function getHeatmapColor(value, metricIdx, heatmapData) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return '#605840';
+  }
+
+  const metricValues = Array.isArray(heatmapData[metricIdx])
+    ? heatmapData[metricIdx].filter(candidate =>
+        typeof candidate === 'number' && Number.isFinite(candidate))
+    : [];
+  if (metricValues.length === 0) return '#605840';
+
+  const min = Math.min(...metricValues);
+  const max = Math.max(...metricValues);
+  if (min === max) return value === 0 ? '#605840' : COLORS.olive;
+
+  const relative = (value - min) / (max - min);
+  if (relative >= 0.8) return COLORS.critical;
+  if (relative >= 0.6) return COLORS.orange;
+  if (relative >= 0.35) return COLORS.amber;
+  if (relative >= 0.1) return COLORS.olive;
+  return '#605840';
 }
 
 /**
@@ -372,7 +440,7 @@ function getHeatmapColor(percent) {
  * @param {string} label - Metric label
  * @param {string} unit - Unit of measurement
  */
-export function buildMetricGauge(containerId, value, label, unit = '%') {
+export function buildMetricGauge(containerId, value, label, unit = '') {
   const container = document.getElementById(containerId);
   if (!container) return null;
 
@@ -469,6 +537,7 @@ export function buildAlertsZoneChart(canvasId, data) {
 
 export default {
   buildStressTimeChart,
+  buildTimeSeriesChart,
   buildRubberDepthChart,
   buildAlertSeverityPie,
   buildFODTrendChart,

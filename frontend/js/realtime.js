@@ -278,6 +278,9 @@ class RealtimeManager {
      * Update KPI boxes with new data
      */
     _updateKPIBoxes(kpis, activeAlerts) {
+        if (document.body?.dataset?.liveKpis === 'false') {
+            return;
+        }
         this._setText(
             'kpi-flights',
             this._formatCount(kpis.flights, true),
@@ -342,7 +345,7 @@ class RealtimeManager {
         const isZoneData = zoneData && typeof zoneData === 'object'
             && !Array.isArray(zoneData);
         const stress = isZoneData ? zoneData.avg_stress : null;
-        const stressText = this._formatMetric(stress, 1, '%');
+        const stressText = this._formatMetric(stress, 1);
         const allowedStatuses = ['NORMAL', 'HIGH', 'CRITICAL', 'NO_DATA'];
         const status = stressText === 'N/A'
             ? 'NO_DATA'
@@ -405,7 +408,10 @@ class RealtimeManager {
 
         const date = typeof timestamp === 'string' ? new Date(timestamp) : null;
         element.textContent = date && Number.isFinite(date.getTime())
-            ? date.toLocaleTimeString()
+            ? date.toLocaleString(undefined, {
+                timeZone: 'UTC',
+                timeZoneName: 'short',
+            })
             : 'N/A';
     }
 

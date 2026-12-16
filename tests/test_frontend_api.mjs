@@ -25,6 +25,13 @@ const apiSource = await readFile(
 const api = await import(
   `data:text/javascript;base64,${Buffer.from(apiSource).toString('base64')}`
 );
+const utilsSource = await readFile(
+  new URL('../frontend/js/utils.js', import.meta.url),
+  'utf8',
+);
+const utils = await import(
+  `data:text/javascript;base64,${Buffer.from(utilsSource).toString('base64')}`
+);
 
 function setSession() {
   session.clear();
@@ -175,4 +182,27 @@ test('other HTTP failures reject with their status instead of returning null', a
     assert.equal(error.code, 'http_error');
     return true;
   });
+});
+
+test('zone identifiers are validated before analytics requests', async () => {
+  const valid = [1, '03'];
+  const invalid = [0, -1, 1.5, 'zone-3', String(Number.MAX_SAFE_INTEGER + 1), Number.MAX_SAFE_INTEGER + 1];
+
+  for (const zone of valid) {
+    assert.ok(utils.isValidZoneId(zone));
+    assert.equal(api.normalizeZoneId(zone), Number(zone));
+  }
+  for (const zone of invalid) {
+    assert.equal(utils.isValidZoneId(zone), false);
+    assert.equal(api.normalizeZoneId(zone), null);
+  }
+
+  for (const zone of invalid) {
+    await assert.rejects(api.fetchFlightsForZone(zone), RangeError);
+  }
+  await assert.rejects(api.fetchTimeSeries('stress', -1), RangeError);
+  await assert.rejects(
+    api.fetchTimeSeries('unsupported_metric'),
+    RangeError,
+  );
 });

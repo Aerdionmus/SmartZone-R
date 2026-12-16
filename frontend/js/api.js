@@ -55,6 +55,17 @@ async function requestJson(url, options = {}) {
   return response.json();
 }
 
+function normalizeZoneId(zone) {
+  if (typeof zone === 'number') {
+    return Number.isSafeInteger(zone) && zone > 0 ? zone : null;
+  }
+  if (typeof zone === 'string' && /^\d+$/.test(zone.trim())) {
+    const number = Number(zone);
+    return Number.isSafeInteger(number) && number > 0 ? number : null;
+  }
+  return null;
+}
+
 // === STATUS ENDPOINTS ===
 async function fetchStatus() {
   return requestJson(`${BASE_URL}/status`);
@@ -70,12 +81,23 @@ async function fetchPhysicalTelemetryStatus() {
 
 // === FLIGHTS ENDPOINTS ===
 async function fetchFlights(zone = null) {
-  const url = zone ? `${BASE_URL}/flights?zone=${zone}` : `${BASE_URL}/flights`;
+  if (zone !== null) {
+    const normalized = normalizeZoneId(zone);
+    if (normalized === null) {
+      throw new RangeError('Zone must be a positive integral identifier.');
+    }
+    return requestJson(`${BASE_URL}/flights?zone=${normalized}`);
+  }
+  const url = `${BASE_URL}/flights`;
   return requestJson(url);
 }
 
 async function fetchFlightsForZone(zone) {
-  return requestJson(`${BASE_URL}/flights/zone/${zone}`);
+  const normalized = normalizeZoneId(zone);
+  if (normalized === null) {
+    throw new RangeError('Zone must be a positive integral identifier.');
+  }
+  return requestJson(`${BASE_URL}/flights/zone/${normalized}`);
 }
 
 async function fetchLatestFlight() {
@@ -92,9 +114,29 @@ async function fetchZones() {
 }
 
 async function fetchTimeSeries(metric, zone = null) {
-  const url = zone
-    ? `${BASE_URL}/analytics/timeseries?metric=${metric}&zone=${zone}`
-    : `${BASE_URL}/analytics/timeseries?metric=${metric}`;
+  const supported = new Set([
+    'stress',
+    'rubber_mm',
+    'cracks_mm',
+    'water_mm',
+    'fod_weight_g',
+    'temperature_C',
+    'humidity_pct',
+    'rain_mm',
+  ]);
+  if (!supported.has(metric)) {
+    throw new RangeError('Unsupported analytics time-series metric.');
+  }
+  if (zone !== null) {
+    const normalized = normalizeZoneId(zone);
+    if (normalized === null) {
+      throw new RangeError('Zone must be a positive integral identifier.');
+    }
+    return requestJson(
+      `${BASE_URL}/analytics/timeseries?metric=${encodeURIComponent(metric)}&zone=${normalized}`,
+    );
+  }
+  const url = `${BASE_URL}/analytics/timeseries?metric=${encodeURIComponent(metric)}`;
   return requestJson(url);
 }
 
@@ -125,6 +167,7 @@ async function fetchAlertsByZone() {
 // === EXPORT ALL FUNCTIONS ===
 export {
   ApiError,
+  normalizeZoneId,
   fetchStatus,
   fetchPhysicalTelemetryLatest,
   fetchPhysicalTelemetryStatus,

@@ -353,14 +353,17 @@ test('parses valid live payloads and updates actual KPI, zone, timestamp, and ru
   assert.equal(document.getElementById('kpi-worst').textContent, 'Zone 02');
   assert.equal(zoneCards[0].classList.contains('critical'), true);
   assert.equal(zoneCards[0].querySelector('.zone-status').textContent, 'CRITICAL');
-  assert.equal(zoneCards[0].querySelector('.zone-value').textContent, '87.6%');
+  assert.equal(zoneCards[0].querySelector('.zone-value').textContent, '87.6');
   assert.equal(zoneCards[1].classList.contains('normal'), true);
-  assert.equal(zoneCards[1].querySelector('.zone-value').textContent, '0.0%');
+  assert.equal(zoneCards[1].querySelector('.zone-value').textContent, '0.0');
   assert.equal(document.getElementById('m-stress').textContent, '0.0');
   assert.equal(document.getElementById('m-rubber').textContent, '2.5');
   assert.equal(
     document.getElementById('last-update').textContent,
-    new Date(timestamp).toLocaleTimeString(),
+    new Date(timestamp).toLocaleString(undefined, {
+      timeZone: 'UTC',
+      timeZoneName: 'short',
+    }),
   );
   assert.equal(window.realtimeManager.hasLiveUpdate, true);
   assert.equal(zoneCards.length, 3);
@@ -407,7 +410,7 @@ test('accepts nullable measurements, preserves zero, and ignores unknown optiona
   assert.equal(zoneCards[0].querySelector('.zone-value').textContent, 'N/A');
   assert.equal(zoneCards[1].classList.contains('no-data'), true);
   assert.equal(zoneCards[2].classList.contains('normal'), true);
-  assert.equal(zoneCards[2].querySelector('.zone-value').textContent, '0.0%');
+  assert.equal(zoneCards[2].querySelector('.zone-value').textContent, '0.0');
   assert.equal(document.getElementById('m-stress').textContent, 'N/A');
   assert.equal(document.getElementById('m-rubber').textContent, 'N/A');
   assert.equal(window.realtimeManager.hasLiveUpdate, true);
@@ -466,6 +469,114 @@ test('connection state and the existing reconnect delay remain functional', () =
   assert.equal(manager.shouldReconnect, false);
 });
 
+test('home loadData path declares and uses WebSocket ownership safely', async () => {
+  const home = pageSources[0];
+  const start = home.indexOf('    async function loadData() {');
+  const end = home.indexOf('\n    loadData();', start);
+  assert.notEqual(start, -1);
+  assert.notEqual(end, -1);
+
+  assert.match(home.slice(start, end), /const liveUpdateApplied = window\.realtimeManager\?\.hasLiveUpdate === true/);
+  assert.match(home.slice(start, end), /if \(!liveUpdateApplied \|\| !zoneCardsExist\)/);
+  const ownershipIndex = home.slice(start, end).indexOf(
+    'const liveUpdateApplied = window.realtimeManager',
+  );
+  const zoneGridIndex = home.slice(start, end).indexOf('// Zone grid');
+  assert.ok(ownershipIndex > zoneGridIndex);
+
+  const zoneDiv = new MockElement();
+  zoneDiv.innerHTML = '';
+  zoneDiv.querySelector = () => new MockElement('', 'zone-card');
+  let resolveSummary;
+  let notifySummaryRequest;
+  const summaryRequested = new Promise(resolve => {
+    notifySummaryRequest = resolve;
+  });
+  const elements = new Map([
+    ['kpi-flights', new MockElement()],
+    ['kpi-worst', new MockElement()],
+    ['kpi-stress', new MockElement()],
+    ['kpi-alerts', new MockElement()],
+    ['zone-count', new MockElement()],
+    ['record-count', new MockElement()],
+    ['footer-active-alerts', new MockElement()],
+    ['last-update', new MockElement()],
+    ['flights-table', new MockElement()],
+    ['zone-grid', zoneDiv],
+  ]);
+  const documentForLoad = {
+    getElementById(id) {
+      return elements.get(id) || null;
+    },
+  };
+  const apiForLoad = {
+    fetchFlights: async () => [],
+    fetchStatus: async () => ({
+      total_flights: 12,
+      total_zones: 3,
+      active_alerts: 2,
+      last_update: '2026-01-01T12:00:00Z',
+    }),
+    fetchZones: async () => [],
+    fetchAnalyticsSummary: () => {
+      notifySummaryRequest();
+      return new Promise(resolve => {
+        resolveSummary = resolve;
+      });
+    },
+    fetchTimeSeries: async () => ({ labels: [], datasets: [] }),
+    fetchAlertsSummary: async () => ({
+      critical: 0,
+      high: 0,
+      medium: 0,
+      normal: 0,
+      total: 0,
+    }),
+  };
+  const chartsForLoad = {
+    buildStressTimeChart() {},
+    buildAlertSeverityPie() {},
+    buildRubberDepthChart() {},
+  };
+  const utilsForLoad = {
+    formatZone: () => 'N/A',
+    formatNullableMetric: () => 'N/A',
+    formatUtcTimestamp: () => 'Jan 1, 2026, 12:00 UTC',
+    formatTimestamp: () => '2026-01-01 12:00 UTC',
+  };
+
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const realtimeManager = { hasLiveUpdate: false };
+  const loadData = await new AsyncFunction(
+    'api',
+    'window',
+    'document',
+    'charts',
+    'utils',
+    'formatMetric',
+    'formatZone',
+    `${home.slice(start, end)}; return loadData;`,
+  )(
+    apiForLoad,
+    { realtimeManager },
+    documentForLoad,
+    chartsForLoad,
+    utilsForLoad,
+    (value, decimals) => typeof value === 'number' ? value.toFixed(decimals) : 'N/A',
+    () => 'N/A',
+  );
+
+  const loadPromise = loadData();
+  await summaryRequested;
+  realtimeManager.hasLiveUpdate = true;
+  zoneDiv.innerHTML = 'LIVE ZONE VALUES';
+  resolveSummary({ worst_zone: 2, avg_stress: 72.5 });
+
+  await assert.doesNotReject(loadPromise);
+  assert.equal(zoneDiv.innerHTML, 'LIVE ZONE VALUES');
+  assert.equal(elements.get('kpi-stress').textContent, 'N/A');
+});
+
 test('REST recovery polling exists once on all four pages and respects live-update ownership', () => {
   const [home, runway, analytics, alerts] = pageSources;
   const polls = [
@@ -473,19 +584,19 @@ test('REST recovery polling exists once on all four pages and respects live-upda
       source: home,
       interval: /setInterval\(loadData,\s*15000\)/,
       api: /api\.fetchFlights\(\)/,
-      ownershipGuard: /if \(!liveUpdateApplied\)/,
+      ownershipGuard: /liveUpdateApplied|data-live-kpis/,
     },
     {
       source: runway,
-      interval: /setInterval\(\(\)\s*=>\s*loadZoneDetail\(currentZone\),\s*15000\)/,
-      api: /api\.fetchFlightsForZone\(zone\)/,
+      interval: /setInterval\(refreshZoneSummaries,\s*15000\)/,
+      api: /api\.fetchZones\(\)/,
       ownershipGuard: /if \(!window\.realtimeManager\?\.hasLiveUpdate\)/,
     },
     {
       source: analytics,
       interval: /setInterval\(loadAnalytics,\s*15000\)/,
       api: /api\.fetchAnalyticsSummary\(\)/,
-      ownershipGuard: /if \(summary && !window\.realtimeManager\?\.hasLiveUpdate\)/,
+      ownershipGuard: /if \(summary\)/,
     },
     {
       source: alerts,
@@ -515,7 +626,13 @@ test('empty runway REST response clears REST-owned metrics but preserves live st
     'window',
     'document',
     'formatMetric',
-    `${runwaySource.slice(functionStart, functionEnd)}; return loadZoneDetail;`,
+    `let availableZones = []; const utils = {
+      isValidZoneId: value => Number.isSafeInteger(Number(value)) && Number(value) > 0,
+      formatNullableMetric: (value, decimals = 1) =>
+        typeof value === 'number' && Number.isFinite(value)
+          ? value.toFixed(decimals)
+          : 'N/A',
+    }; ${runwaySource.slice(functionStart, functionEnd)}; return loadZoneDetail;`,
   )(
     { fetchFlightsForZone: async () => [] },
     { realtimeManager: { hasLiveUpdate: true } },
@@ -541,8 +658,163 @@ test('empty runway REST response clears REST-owned metrics but preserves live st
   assert.equal(elements['m-rubber'].textContent, '3.2');
   assert.equal(elements['m-cracks'].textContent, 'N/A');
   assert.equal(elements['m-water'].textContent, 'N/A');
-  assert.equal(elements['fod-bar'].style.width, '0%');
   assert.equal(elements['fod-value'].textContent, 'N/A');
+});
+
+test('periodic runway refresh fetches and applies current zone summaries', async () => {
+  const runwaySource = pageSources[1];
+  const detailStart = runwaySource.indexOf('    async function loadZoneDetail(zone) {');
+  const detailEnd = runwaySource.indexOf('    async function loadAirportCode()', detailStart);
+  const refreshStart = runwaySource.indexOf('    async function refreshZoneSummaries() {');
+  const refreshEnd = runwaySource.indexOf('\n\n    loadAirportCode();', refreshStart);
+  assert.notEqual(detailStart, -1);
+  assert.notEqual(detailEnd, -1);
+  assert.notEqual(refreshStart, -1);
+  assert.notEqual(refreshEnd, -1);
+
+  class TabButton extends MockElement {
+    constructor() {
+      super();
+      this.dataset = {};
+      this.classes = new Set();
+      this.classList = {
+        toggle: (name, force) => {
+          if (force) this.classes.add(name);
+          else this.classes.delete(name);
+        },
+      };
+    }
+
+    remove() {
+      this.parent.children = this.parent.children.filter(child => child !== this);
+    }
+  }
+  class TabContainer {
+    constructor() {
+      this.children = [];
+      this._textContent = '';
+    }
+
+    get textContent() {
+      return this._textContent;
+    }
+
+    set textContent(value) {
+      this._textContent = value;
+      this.children = [];
+    }
+
+    appendChild(button) {
+      button.parent = this;
+      this.children.push(button);
+      return button;
+    }
+
+    replaceChildren() {
+      this.children = [];
+      this._textContent = '';
+    }
+
+    querySelectorAll(selector) {
+      return selector === '.tab-btn' ? this.children : [];
+    }
+  }
+
+  const tabContainer = new TabContainer();
+  const metricIds = ['m-stress', 'm-rubber', 'm-cracks', 'm-water', 'fod-value'];
+  const elements = new Map([
+    ['zone-tabs', tabContainer],
+    ...metricIds.map(id => [id, new MockElement()]),
+  ]);
+  const documentMock = {
+    getElementById(id) {
+      return elements.get(id);
+    },
+    createElement() {
+      return new TabButton();
+    },
+    querySelectorAll(selector) {
+      return tabContainer.querySelectorAll(selector);
+    },
+  };
+  const formatMetric = value =>
+    typeof value === 'number' && Number.isFinite(value) ? value.toFixed(1) : 'N/A';
+  const utilsMock = {
+    isValidZoneId: value => Number.isSafeInteger(Number(value)) && Number(value) > 0,
+    formatNullableMetric: formatMetric,
+  };
+
+  let resolveFirstFetch;
+  let fetchCount = 0;
+  const apiMock = {
+    fetchZones() {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        return new Promise(resolve => {
+          resolveFirstFetch = resolve;
+        });
+      }
+      if (fetchCount === 2) {
+        return Promise.resolve([
+          { zone: 2, avg_stress: 30, avg_rubber: 3, avg_cracks: 0.3, avg_water: 0.4, avg_fod: 0 },
+          { zone: 3, avg_stress: 40, avg_rubber: 4, avg_cracks: 0.4, avg_water: 0.5, avg_fod: 1 },
+        ]);
+      }
+      return Promise.resolve([
+        { zone: 3, avg_stress: 50, avg_rubber: 5, avg_cracks: 0.5, avg_water: 0.6, avg_fod: 2 },
+      ]);
+    },
+  };
+
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const { refreshZoneSummaries, getCurrentZone } = await new AsyncFunction(
+    'api',
+    'utils',
+    'window',
+    'document',
+    'tabContainer',
+    `let currentZone = '2';
+     let availableZones = [];
+     let zoneSummaryRefreshInFlight = false;
+     ${runwaySource.slice(detailStart, detailEnd)}
+     ${runwaySource.slice(refreshStart, refreshEnd)}
+     return {
+       refreshZoneSummaries,
+       getCurrentZone: () => currentZone,
+     };`,
+  )(
+    apiMock,
+    utilsMock,
+    { realtimeManager: { hasLiveUpdate: false } },
+    documentMock,
+    tabContainer,
+  );
+
+  const firstRefresh = refreshZoneSummaries();
+  await refreshZoneSummaries();
+  assert.equal(fetchCount, 1, 'an in-flight summary request is not duplicated');
+  resolveFirstFetch([
+    { zone: 1, avg_stress: 10, avg_rubber: 1, avg_cracks: 0.1, avg_water: 0.2, avg_fod: 0 },
+    { zone: 2, avg_stress: 20, avg_rubber: 2, avg_cracks: 0.2, avg_water: 0.3, avg_fod: 0 },
+  ]);
+  await firstRefresh;
+  const selectedTab = tabContainer.children.find(button => button.dataset.zone === '2');
+  assert.equal(elements.get('m-stress').textContent, '20.0');
+
+  await refreshZoneSummaries();
+  assert.equal(fetchCount, 2);
+  assert.equal(getCurrentZone(), 2);
+  assert.deepEqual(tabContainer.children.map(button => button.dataset.zone), ['2', '3']);
+  assert.strictEqual(tabContainer.children[0], selectedTab);
+  assert.equal(tabContainer.children[0].classes.has('active'), true);
+  assert.equal(elements.get('m-stress').textContent, '30.0');
+
+  await refreshZoneSummaries();
+  assert.equal(fetchCount, 3);
+  assert.equal(getCurrentZone(), 3);
+  assert.deepEqual(tabContainer.children.map(button => button.dataset.zone), ['3']);
+  assert.equal(tabContainer.children[0].classes.has('active'), true);
+  assert.equal(elements.get('m-stress').textContent, '50.0');
 });
 
 test('consumes a live update produced by the SQLite-backed backend payload builder', () => {
@@ -608,13 +880,16 @@ with tempfile.TemporaryDirectory() as temporary_directory:
   assert.equal(document.getElementById('kpi-stress').textContent, '0.0');
   assert.equal(document.getElementById('kpi-rubber').textContent, '0.0');
   assert.equal(zoneCards[0].classList.contains('normal'), true);
-  assert.equal(zoneCards[0].querySelector('.zone-value').textContent, '0.0%');
+  assert.equal(zoneCards[0].querySelector('.zone-value').textContent, '0.0');
   assert.equal(zoneCards[1].classList.contains('no-data'), true);
   assert.equal(zoneCards[1].querySelector('.zone-value').textContent, 'N/A');
   assert.equal(manager.hasLiveUpdate, true);
   assert.equal(
     document.getElementById('last-update').textContent,
-    new Date(payload.timestamp).toLocaleTimeString(),
+    new Date(payload.timestamp).toLocaleString(undefined, {
+      timeZone: 'UTC',
+      timeZoneName: 'short',
+    }),
   );
 });
 

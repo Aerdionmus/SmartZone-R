@@ -50,7 +50,7 @@
     });
   </script>
 </head>
-<body>
+<body data-live-kpis="false">
   <!-- HEADER -->
   <header class="header">
     <div class="header-left">
@@ -99,9 +99,9 @@
             <div class="kpi-value" id="kpi-worst">N/A</div>
           </div>
           <div class="kpi-box">
-            <div class="kpi-label">AVG STRESS</div>
+            <div class="kpi-label">SIMULATED STRESS SCORE</div>
             <div class="kpi-value" id="kpi-stress">N/A</div>
-            <div style="font-size: 9px; color: #a09870; margin-top: 4px;">%</div>
+            <div style="font-size: 9px; color: #a09870; margin-top: 4px;">0–100</div>
           </div>
         </div>
       </div>
@@ -112,8 +112,8 @@
       <div class="panel-content" style="padding: 4px; display: flex; justify-content: space-between; font-size: 11px;">
         <span><span style="color: #7ab800;">●</span> DB: OK</span>
         <span>LAST UPDATE: <span id="last-update">N/A</span></span>
-        <span>ZONES: <span style="color: #c8a800;">10</span></span>
-        <span>RECORDS: <span style="color: #c8a800;" id="record-count">2,847</span></span>
+        <span>ZONES: <span style="color: #c8a800;" id="zone-count">N/A</span></span>
+        <span>RECORDS: <span style="color: #c8a800;" id="record-count">N/A</span></span>
       </div>
     </div>
 
@@ -152,12 +152,11 @@
                 <th>FLTID</th>
                 <th>ACFT</th>
                 <th>ZONE</th>
-                <th>STRESS</th>
-                <th>STATUS</th>
+                <th>SIMULATED SCORE</th>
               </tr>
             </thead>
             <tbody id="flights-table">
-              <tr><td colspan="6" style="text-align: center; padding: 12px;">Loading...</td></tr>
+              <tr>              <td colspan="5" style="text-align: center; padding: 12px;">Loading...</td></tr>
             </tbody>
           </table>
         </div>
@@ -212,13 +211,14 @@
         <span class="status-text">WS: OFFLINE</span>
       </span>
       <span class="status-item"><span class="status-indicator ok"></span>DB: OK</span>
-      <span class="status-item"><span style="color: #a09870;">48R ACTIVE</span></span>
+      <span class="status-item"><span style="color: #a09870;" id="footer-active-alerts">N/A ACTIVE</span></span>
     </div>
   </footer>
 
   <script type="module">
     import * as api from './js/api.js';
     import * as charts from './js/charts.js';
+    import * as utils from './js/utils.js';
     import { initializePhysicalTelemetry } from './js/physicalTelemetry.js';
 
     // Update time
@@ -244,6 +244,7 @@
         const flights = await api.fetchFlights() || [];
         const status = await api.fetchStatus();
         const zones = await api.fetchZones() || [];
+        const summary = await api.fetchAnalyticsSummary();
 
         // Update airport code in header (from env variable)
         const airportCodeEl = document.getElementById('airport-code');
@@ -251,46 +252,49 @@
           airportCodeEl.textContent = status.airport_code.toUpperCase();
         }
 
-        const liveUpdateApplied = window.realtimeManager?.hasLiveUpdate;
-        if (!liveUpdateApplied) {
-          document.getElementById('kpi-flights').textContent =
-            String(flights.length).padStart(3, '0');
-          const validStress = flights
-            .map(flight => flight?.stress)
-            .filter(value => typeof value === 'number' && Number.isFinite(value));
-          const avgStress = validStress.length
-            ? validStress.reduce((sum, value) => sum + value, 0) / validStress.length
-            : null;
-          const worstZone = zones.reduce((worst, zone) =>
-            zone
-              && typeof zone.avg_stress === 'number'
-              && Number.isFinite(zone.avg_stress)
-              && (!worst || zone.avg_stress > worst.avg_stress)
-              ? zone
-              : worst,
-          null);
-          document.getElementById('kpi-worst').textContent =
-            worstZone ? formatZone(worstZone.zone) : 'N/A';
-          document.getElementById('kpi-stress').textContent = formatMetric(avgStress, 1);
-          document.getElementById('last-update').textContent = new Date().toLocaleTimeString();
-        }
+        document.getElementById('kpi-flights').textContent =
+          Number.isSafeInteger(status?.total_flights) && status.total_flights >= 0
+            ? String(status.total_flights).padStart(3, '0')
+            : 'N/A';
+        document.getElementById('kpi-worst').textContent =
+          utils.formatZone(summary?.worst_zone);
+        document.getElementById('kpi-stress').textContent =
+          utils.formatNullableMetric(summary?.avg_stress, 1);
+        document.getElementById('kpi-alerts').textContent =
+          Number.isSafeInteger(status?.active_alerts) && status.active_alerts >= 0
+            ? String(status.active_alerts).padStart(3, '0')
+            : 'N/A';
+        document.getElementById('zone-count').textContent =
+          Number.isSafeInteger(status?.total_zones) && status.total_zones >= 0
+            ? String(status.total_zones)
+            : 'N/A';
+        document.getElementById('record-count').textContent =
+          Number.isSafeInteger(status?.total_flights) && status.total_flights >= 0
+            ? status.total_flights.toLocaleString()
+            : 'N/A';
+        document.getElementById('footer-active-alerts').textContent =
+          Number.isSafeInteger(status?.active_alerts) && status.active_alerts >= 0
+            ? `${status.active_alerts} ACTIVE`
+            : 'N/A ACTIVE';
+        document.getElementById('last-update').textContent =
+          utils.formatUtcTimestamp(status?.last_update);
 
         // Flight table
         const tbody = document.getElementById('flights-table');
         tbody.innerHTML = flights.slice(0, 15).map(f => `
           <tr>
-            <td>${new Date(f.timestamp).toLocaleTimeString().slice(0, 5)}</td>
-            <td>${f.flight_id}</td>
-            <td>${f.aircraft}</td>
-            <td>${String(f.zone).padStart(2, '0')}</td>
-            <td>${formatMetric(f.stress, 0)}</td>
-            <td class="${typeof f.stress !== 'number' || !Number.isFinite(f.stress) ? '' : f.stress > 85 ? 'status-critical' : f.stress > 70 ? 'status-high' : 'status-normal'}">${typeof f.stress !== 'number' || !Number.isFinite(f.stress) ? 'N/A' : f.stress > 85 ? 'CRIT' : f.stress > 70 ? 'HIGH' : 'OK'}</td>
+            <td>${utils.formatUtcTimestamp(f.timestamp)}</td>
+            <td>${f.flight_id ?? 'N/A'}</td>
+            <td>${f.aircraft ?? 'N/A'}</td>
+            <td>${utils.formatZone(f.zone)}</td>
+            <td>${utils.formatNullableMetric(f.stress, 1)}</td>
           </tr>
         `).join('');
 
         // Zone grid
         const zoneDiv = document.getElementById('zone-grid');
         const zoneCardsExist = Boolean(zoneDiv.querySelector('.zone-card'));
+        const liveUpdateApplied = window.realtimeManager?.hasLiveUpdate === true;
         if (!liveUpdateApplied || !zoneCardsExist) {
           zoneDiv.innerHTML = zones
             .filter(zone => zone && Number.isInteger(Number(zone.zone)) && Number(zone.zone) > 0)
@@ -312,8 +316,8 @@
                 <div class="zone-card ${statusClass}">
                   <div class="zone-number">${String(zone.zone).padStart(2, '0')}</div>
                   <div class="zone-status ${statusClass === 'no-data' ? 'no-data' : `status-${statusClass}`}">${statusText}</div>
-                  <div class="zone-stress">STRESS</div>
-                  <div class="zone-value">${formatMetric(zone.avg_stress, 1, '%')}</div>
+                  <div class="zone-stress">SIMULATED STRESS SCORE (0–100)</div>
+                  <div class="zone-value">${formatMetric(zone.avg_stress, 1)}</div>
                 </div>`;
             }).join('');
           if (liveUpdateApplied) {
@@ -331,14 +335,8 @@
         const alertSummary = await api.fetchAlertsSummary();
         if (alertSummary) charts.buildAlertSeverityPie('alerts-chart', alertSummary);
 
-        // Rubber depth chart - use zone data
-        if (zones && zones.length > 0) {
-          const rubberData = {
-            labels: zones.map(z => `Zone ${String(z.zone).padStart(2, '0')}`),
-            data: zones.map(z => z.avg_rubber)
-          };
-          charts.buildRubberDepthChart('rubber-chart', rubberData);
-        }
+        const rubberData = await api.fetchTimeSeries('rubber_mm');
+        if (rubberData) charts.buildRubberDepthChart('rubber-chart', rubberData);
 
 
       } catch (error) {

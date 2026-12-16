@@ -28,7 +28,7 @@
     });
   </script>
 </head>
-<body>
+<body data-live-kpis="false">
   <header class="header">
     <div class="header-left">
       <div class="header-title">SMARTZONE-R</div>
@@ -75,9 +75,9 @@
             <div class="kpi-value" id="kpi-worst">--</div>
           </div>
           <div class="kpi-box">
-            <div class="kpi-label">AVG STRESS</div>
+            <div class="kpi-label">SIMULATED STRESS SCORE</div>
             <div class="kpi-value" id="kpi-stress">--</div>
-            <div style="font-size: 9px; color: #a09870;">%</div>
+            <div style="font-size: 9px; color: #a09870;">0–100</div>
           </div>
           <div class="kpi-box">
             <div class="kpi-label">AVG RUBBER</div>
@@ -90,22 +90,23 @@
 
     <!-- FILTERS -->
     <div class="panel">
-      <div class="panel-header"><span class="panel-title">FILTERS</span></div>
+      <div class="panel-header"><span class="panel-title">METRIC AND ZONE</span></div>
       <div class="panel-content">
         <div class="filter-bar">
           <label style="color: #a09870; font-size: 11px;">ZONE:</label>
-          <select class="filter-input" style="width: 80px;">
+          <select id="analytics-zone-filter" class="filter-input" style="width: 80px;">
             <option>ALL</option>
-            <option>Z01</option>
-            <option>Z02</option>
-            <option>Z03</option>
           </select>
-          <label style="color: #a09870; font-size: 11px; margin-left: 12px;">AIRCRAFT:</label>
-          <select class="filter-input" style="width: 100px;">
-            <option>ALL</option>
-            <option>B777</option>
-            <option>A320</option>
-            <option>B787</option>
+          <label style="color: #a09870; font-size: 11px; margin-left: 12px;">METRIC:</label>
+          <select id="analytics-metric-filter" class="filter-input" style="width: 150px;">
+            <option value="stress">Simulated Stress Score</option>
+            <option value="rubber_mm">Rubber (mm)</option>
+            <option value="cracks_mm">Cracks (mm)</option>
+            <option value="water_mm">Water (mm)</option>
+            <option value="fod_weight_g">FOD (g)</option>
+            <option value="temperature_C">Temperature (°C)</option>
+            <option value="humidity_pct">Humidity (%)</option>
+            <option value="rain_mm">Rain (mm)</option>
           </select>
           <button onclick="applyFilters()" style="margin-left: auto; padding: 4px 12px; border: 2px solid #c8a800; background: transparent; color: #c8a800; cursor: pointer;">APPLY</button>
           <button id="export-csv-button" hidden onclick="exportToCSV()" style="padding: 4px 12px; border: 2px solid #3a3820; background: transparent; color: #a09870; cursor: pointer;">EXPORT CSV</button>
@@ -116,15 +117,9 @@
     <!-- LARGE CHARTS -->
     <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px;">
       <div class="panel">
-        <div class="panel-header"><span class="panel-title">STRESS TREND (24H)</span></div>
+        <div class="panel-header"><span class="panel-title" id="timeseries-title">SIMULATED STRESS SCORE (24H)</span></div>
         <div class="panel-content">
-          <canvas id="stress-line-chart"></canvas>
-        </div>
-      </div>
-      <div class="panel">
-        <div class="panel-header"><span class="panel-title">RUBBER DEPTH (24H)</span></div>
-        <div class="panel-content">
-          <canvas id="rubber-line-chart"></canvas>
+          <canvas id="analytics-timeseries-chart"></canvas>
         </div>
       </div>
     </div>
@@ -132,22 +127,22 @@
     <!-- THREE CHARTS -->
     <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 8px;">
       <div class="panel">
-        <div class="panel-header"><span class="panel-title">AIRCRAFT IMPACT</span></div>
+        <div class="panel-header"><span class="panel-title">FLIGHT RECORDS BY ZONE</span></div>
         <div class="panel-content"><canvas id="aircraft-chart"></canvas></div>
       </div>
       <div class="panel">
-        <div class="panel-header"><span class="panel-title">FOD TREND</span></div>
-        <div class="panel-content"><canvas id="fod-chart"></canvas></div>
+        <div class="panel-header"><span class="panel-title">ANOMALIES</span></div>
+        <div class="panel-content" id="anomaly-summary" style="text-align:center;color:#c8a800;">N/A</div>
       </div>
       <div class="panel">
-        <div class="panel-header"><span class="panel-title">ANOMALIES</span></div>
-        <div class="panel-content"><canvas id="anomaly-chart"></canvas></div>
+        <div class="panel-header"><span class="panel-title">RAW ZONE HEATMAP</span></div>
+        <div class="panel-content" id="zone-heatmap">Loading...</div>
       </div>
     </div>
 
     <!-- RISK MATRIX TABLE -->
     <div class="panel">
-      <div class="panel-header"><span class="panel-title">ZONE × METRIC RISK MATRIX</span></div>
+      <div class="panel-header"><span class="panel-title">ZONE × METRIC RAW MEANS</span></div>
       <div class="panel-content" style="padding: 0; overflow-x: auto;">
         <table class="risk-matrix">
           <thead>
@@ -186,6 +181,7 @@
   <script type="module">
     import * as api from './js/api.js';
     import * as charts from './js/charts.js';
+    import * as utils from './js/utils.js';
     import { updateFlightExportVisibility } from './js/uiPermissions.js';
 
     const formatMetric = (value, decimals) =>
@@ -211,13 +207,7 @@
     }
 
     window.applyFilters = function() {
-      const zone = document.querySelector('select').value;
-      if (zone === 'ALL') {
-        loadAnalytics();
-      } else {
-        alert(`Filter by ${zone} not yet implemented. Showing all zones.`);
-        loadAnalytics();
-      }
+      loadAnalytics();
     };
 
     window.exportToCSV = async function() {
@@ -228,17 +218,9 @@
           return;
         }
 
-        let csv = 'Time,Flight ID,Aircraft,Zone,Stress,Rubber,Cracks,Water,FOD,Status\n';
+        let csv = 'Time,Flight ID,Aircraft,Zone,Simulated Stress Score,Rubber (mm),Cracks (mm),Water (mm),FOD (g)\n';
         flights.forEach(f => {
-          const hasStress = typeof f.stress === 'number' && Number.isFinite(f.stress);
-          const status = !hasStress
-            ? 'N/A'
-            : f.stress > 85
-              ? 'CRITICAL'
-              : f.stress > 70
-                ? 'HIGH'
-                : 'OK';
-          csv += `${f.timestamp},${f.flight_id},${f.aircraft},${f.zone},${formatMetric(f.stress, 1)},${formatMetric(f.rubber_mm, 1)},${formatMetric(f.cracks_mm, 1)},${formatMetric(f.water_mm, 1)},${formatMetric(f.fod_weight_g, 2)},${status}\n`;
+          csv += `${f.timestamp ?? 'N/A'},${f.flight_id ?? 'N/A'},${f.aircraft ?? 'N/A'},${f.zone ?? 'N/A'},${formatMetric(f.stress, 1)},${formatMetric(f.rubber_mm, 1)},${formatMetric(f.cracks_mm, 1)},${formatMetric(f.water_mm, 1)},${formatMetric(f.fod_weight_g, 2)}\n`;
         });
 
         const blob = new Blob([csv], { type: 'text/csv' });
@@ -260,15 +242,16 @@
       try {
         const summary = await api.fetchAnalyticsSummary();
         const zones = await api.fetchZones() || [];
-        const flights = await api.fetchFlights() || [];
 
-        if (summary && !window.realtimeManager?.hasLiveUpdate) {
+        if (summary) {
           document.getElementById('kpi-flights').textContent =
             Number.isFinite(summary.total_flights)
               ? String(summary.total_flights).padStart(3, '0')
               : 'N/A';
           document.getElementById('kpi-anomaly').textContent =
-            String(flights.filter(flight => flight?.anomaly === 1).length);
+            Number.isSafeInteger(summary.anomaly_count)
+              ? String(summary.anomaly_count)
+              : 'N/A';
           document.getElementById('kpi-worst').textContent =
             Number.isInteger(summary.worst_zone) && summary.worst_zone > 0
               ? `Zone ${String(summary.worst_zone).padStart(2, '0')}`
@@ -277,6 +260,35 @@
             formatMetric(summary.avg_stress, 1);
           document.getElementById('kpi-rubber').textContent =
             formatMetric(summary.avg_rubber, 1);
+        }
+
+        const anomalyElement = document.getElementById('anomaly-summary');
+        if (anomalyElement) {
+          const count = Number.isSafeInteger(summary?.anomaly_count)
+            ? summary.anomaly_count
+            : null;
+          const rate = typeof summary?.anomaly_rate === 'number'
+            && Number.isFinite(summary.anomaly_rate)
+            ? `${summary.anomaly_rate.toFixed(2)}%`
+            : 'N/A';
+          anomalyElement.textContent = count === null
+            ? `Anomaly count: N/A — Rate: ${rate}`
+            : `Anomalies: ${count} — Rate: ${rate}`;
+        }
+
+        const zoneFilter = document.getElementById('analytics-zone-filter');
+        if (zoneFilter && zoneFilter.dataset.populated !== 'true') {
+          zones
+            .map(zone => zone?.zone)
+            .filter(zone => utils.isValidZoneId(zone))
+            .sort((a, b) => a - b)
+            .forEach(zone => {
+              const option = document.createElement('option');
+              option.value = String(zone);
+              option.textContent = `Z${String(zone).padStart(2, '0')}`;
+              zoneFilter.appendChild(option);
+            });
+          zoneFilter.dataset.populated = 'true';
         }
 
         // Risk Matrix
@@ -288,8 +300,8 @@
           const rubber = zone.avg_rubber;
           return `<tr>
             <td><strong>${Number.isInteger(Number(zone.zone)) ? String(Number(zone.zone)).padStart(2, '0') : 'N/A'}</strong></td>
-            <td class="${Number.isFinite(stress) && stress > 85 ? 'risk-high' : Number.isFinite(stress) && stress > 70 ? 'risk-med' : ''}">${formatMetric(stress, 0)}</td>
-            <td class="${Number.isFinite(rubber) && rubber > 5 ? 'risk-high' : Number.isFinite(rubber) && rubber > 3 ? 'risk-med' : ''}">${formatMetric(rubber, 1)}</td>
+            <td>${formatMetric(stress, 1)}</td>
+            <td>${formatMetric(rubber, 1)}</td>
             <td>${formatMetric(zone.avg_cracks, 1)}</td>
             <td>${formatMetric(zone.avg_water, 1)}</td>
             <td>${formatMetric(zone.avg_fod, 0)}</td>
@@ -297,44 +309,45 @@
           </tr>`;
         }).join('');
 
-        // Charts
-        const stressData = await api.fetchTimeSeries('stress');
-        const rubberData = await api.fetchTimeSeries('rubber_mm');
-        
-        if (stressData) charts.buildStressTimeChart('stress-line-chart', stressData);
-        if (rubberData) charts.buildRubberDepthChart('rubber-line-chart', rubberData);
+        // Time-series selector
+        const metricSelect = document.getElementById('analytics-metric-filter');
+        const selectedMetric = metricSelect?.value || 'stress';
+        const selectedZoneValue = zoneFilter?.value || 'ALL';
+        const selectedZone = selectedZoneValue === 'ALL'
+          ? null
+          : utils.isValidZoneId(selectedZoneValue)
+            ? Number(selectedZoneValue)
+            : null;
+        if (zoneFilter?.value !== 'ALL' && selectedZone === null) {
+          throw new RangeError('Invalid analytics zone filter.');
+        }
+        const metricLabels = {
+          stress: 'Simulated Stress Score (0–100)',
+          rubber_mm: 'Rubber (mm)',
+          cracks_mm: 'Cracks (mm)',
+          water_mm: 'Water (mm)',
+          fod_weight_g: 'FOD (g)',
+          temperature_C: 'Temperature (°C)',
+          humidity_pct: 'Humidity (%)',
+          rain_mm: 'Rain (mm)',
+        };
+        document.getElementById('timeseries-title').textContent =
+          `${metricLabels[selectedMetric] || selectedMetric} (24H, UTC)`;
+        const timeSeries = await api.fetchTimeSeries(selectedMetric, selectedZone);
+        if (timeSeries) charts.buildTimeSeriesChart('analytics-timeseries-chart', timeSeries);
 
         // Aircraft impact chart (using zone data)
         if (zones && zones.length > 0) {
           const aircraftData = {
             labels: zones.map(z => `Zone ${String(z.zone).padStart(2, '0')}`),
-            data: zones.map(z => z.flight_count)
+            data: zones.map(z => z.flight_count),
+            label: 'Flight Records',
           };
           charts.buildAircraftImpactChart('aircraft-chart', aircraftData);
         }
 
-        // FOD trend chart
-        const fodData = await api.fetchTimeSeries('fod_weight_g');
-        if (fodData) charts.buildFODTrendChart('fod-chart', fodData);
-
-        // Anomalies chart
-        if (summary) {
-          const anomalyData = {
-            labels: ['Anomalies', 'Normal'],
-            data: [
-              Math.round(summary.anomaly_rate),
-              Math.round(100 - summary.anomaly_rate)
-            ]
-          };
-          charts.buildAlertSeverityPie('anomaly-chart', { 
-            critical: Math.round(summary.anomaly_rate),
-            high: 0,
-            medium: 0,
-            normal: Math.round(100 - summary.anomaly_rate),
-            total: 100
-          });
-        }
-
+        const heatmap = await api.fetchHeatmap();
+        if (heatmap) charts.buildZoneHeatmap('zone-heatmap', heatmap);
 
       } catch (error) {
         console.error('Error loading analytics:', error);
@@ -344,6 +357,8 @@
     loadAirportCode();
     loadAnalytics();
     setInterval(loadAnalytics, 15000);
+    document.getElementById('analytics-metric-filter')?.addEventListener('change', loadAnalytics);
+    document.getElementById('analytics-zone-filter')?.addEventListener('change', loadAnalytics);
 
     // Load user info
     function loadUserInfo() {
