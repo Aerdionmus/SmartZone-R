@@ -3,6 +3,11 @@
 __pycache__/
 *.pyc
 venv/
+.venv/
+.pio/
+coverage/
+.coverage
+htmlcov/
 .DS_Store
 *.log
 /tmp/
