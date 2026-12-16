@@ -7,6 +7,8 @@ import sqlite3
 import pandas as pd
 import logging
 import os
+import math
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -350,315 +352,593 @@ def load_data(strict: bool = False) -> pd.DataFrame:
 
 
 def validate_data(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Validate and clean runway data.
-    
-    Args:
-        df (pd.DataFrame): Raw data
-    
-    Returns:
-        pd.DataFrame: Cleaned data
-    """
-    if df is None or df.empty:
-        return df
-    
-    df = df.copy()
-    
-    # Valid ranges
-    ranges = {
-        "rubber_mm": (0, 20),
-        "cracks_mm": (0, 50),
-        "water_mm": (0, 200),
-        "stress": (0, 1000),
-        "fod_weight_g": (0, 5000),
-        "temperature_C": (-10, 60),
-        "humidity_pct": (0, 100),
-        "rain_mm": (0, 500),
-    }
-    
-    # Drop nulls
-    df = df.dropna(subset=["timestamp"])
-    
-    # Clip numeric columns
-    for col, (min_val, max_val) in ranges.items():
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-            df[col] = df[col].clip(min_val, max_val)
-    
-    return df
+    """Normalize a copy of runway data without clipping or rewriting source values."""
+    if df is None:
+        return pd.DataFrame()
+    normalized = df.copy()
+    if normalized.empty:
+        return normalized
+
+    if "timestamp" in normalized.columns:
+        normalized["timestamp"] = normalized["timestamp"].map(normalize_timestamp)
+    else:
+        normalized["timestamp"] = pd.NaT
+
+    if "zone" in normalized.columns:
+        normalized["zone"] = normalized["zone"].map(normalize_zone)
+    else:
+        normalized["zone"] = pd.Series(pd.NA, index=normalized.index, dtype="object")
+
+    numeric_columns = (
+        "rubber_mm",
+        "cracks_mm",
+        "water_mm",
+        "stress",
+        "fod_weight_g",
+        "temperature_C",
+        "humidity_pct",
+        "rain_mm",
+        "anomaly",
+    )
+    for column in numeric_columns:
+        if column in normalized.columns:
+            normalized[column] = pd.to_numeric(normalized[column], errors="coerce")
+
+    return normalized
+
+
+INDIA_LOCAL_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def normalize_timestamp(value: Any) -> Optional[pd.Timestamp]:
+    """Normalize a runway event timestamp to timezone-aware UTC."""
+    if value is None or value is pd.NaT:
+        return None
+    if isinstance(value, (bool, int, float)):
+        return None
+    if not isinstance(value, (str, datetime, pd.Timestamp)):
+        try:
+            if pd.isna(value):
+                return None
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        timestamp = pd.Timestamp(value)
+        if pd.isna(timestamp):
+            return None
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.tz_localize("Asia/Kolkata")
+        return timestamp.tz_convert("UTC")
+    except (OverflowError, OSError, TypeError, ValueError):
+        return None
+
+
+def normalize_as_of(as_of: Optional[Any] = None) -> pd.Timestamp:
+    if as_of is None:
+        as_of = datetime.now(timezone.utc)
+    normalized = normalize_timestamp(as_of)
+    return normalized if normalized is not None else pd.Timestamp.now(tz="UTC")
+
+
+def normalize_zone(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0 or not number.is_integer():
+        return None
+    return int(number)
+
+
+def coerce_finite_number(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if pd.isna(value):
+            return None
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def is_valid_metric_value(metric: str, value: Any) -> bool:
+    number = coerce_finite_number(value)
+    if number is None:
+        return False
+    if metric == "stress":
+        return 0 <= number <= 100
+    if metric == "humidity_pct":
+        return 0 <= number <= 100
+    if metric in ("rubber_mm", "cracks_mm", "water_mm", "fod_weight_g", "rain_mm"):
+        return number >= 0
+    if metric == "temperature_C":
+        return True
+    if metric == "anomaly":
+        return number in (0, 1)
+    return True
+
+
+def valid_metric_values(df: pd.DataFrame, metric: str) -> pd.Series:
+    if df is None or df.empty or metric not in df.columns:
+        return pd.Series(dtype="float64")
+    values = pd.to_numeric(df[metric], errors="coerce")
+    values = values.map(
+        lambda value: float(value)
+        if coerce_finite_number(value) is not None
+        and is_valid_metric_value(metric, value)
+        else float("nan")
+    )
+    return values.dropna()
+
+
+def mean_metric(df: pd.DataFrame, metric: str) -> Optional[float]:
+    values = valid_metric_values(df, metric)
+    if values.empty:
+        return None
+    decimals = 1 if metric in ("temperature_C", "humidity_pct") else 2
+    return round(float(values.mean()), decimals)
+
+
+def max_metric(df: pd.DataFrame, metric: str) -> Optional[float]:
+    values = valid_metric_values(df, metric)
+    if values.empty:
+        return None
+    decimals = 1 if metric in ("temperature_C", "humidity_pct") else 2
+    return round(float(values.max()), decimals)
+
+
+def normalize_runway_data(df: pd.DataFrame) -> pd.DataFrame:
+    return validate_data(df)
+
+
+def get_base_eligible_population(df: pd.DataFrame, as_of: Optional[Any] = None) -> pd.DataFrame:
+    normalized = normalize_runway_data(df)
+    if normalized.empty:
+        return normalized
+    end = normalize_as_of(as_of)
+    timestamps = normalized["timestamp"]
+    valid_timestamp = timestamps.map(
+        lambda value: value is not None
+        and value is not pd.NaT
+        and pd.notna(value)
+        and value < end
+    )
+    valid_zone = normalized["zone"].map(
+        lambda value: normalize_zone(value) is not None
+    )
+    eligible = normalized.loc[valid_timestamp & valid_zone].copy()
+    eligible["zone"] = eligible["zone"].map(normalize_zone)
+    return eligible
+
+
+def get_lifetime_population(df: pd.DataFrame, as_of: Optional[Any] = None) -> pd.DataFrame:
+    return get_base_eligible_population(df, as_of)
+
+
+def get_operational_population(df: pd.DataFrame, as_of: Optional[Any] = None) -> pd.DataFrame:
+    normalized = get_base_eligible_population(df, as_of)
+    if normalized.empty:
+        return normalized
+    end = normalize_as_of(as_of)
+    start = end - timedelta(hours=1)
+    timestamps = normalized["timestamp"]
+    mask = timestamps.map(lambda value: pd.notna(value) and start <= value < end)
+    return normalized.loc[mask].copy()
+
+
+def get_24h_population(df: pd.DataFrame, as_of: Optional[Any] = None) -> pd.DataFrame:
+    normalized = get_base_eligible_population(df, as_of)
+    if normalized.empty:
+        return normalized
+    end = normalize_as_of(as_of)
+    start = end - timedelta(hours=24)
+    timestamps = normalized["timestamp"]
+    mask = timestamps.map(lambda value: pd.notna(value) and start <= value < end)
+    return normalized.loc[mask].copy()
 
 
 def get_zone_summary(df: pd.DataFrame) -> list:
-    """
-    Get per-zone aggregated metrics.
-    
-    Args:
-        df (pd.DataFrame): Flight data
-    
-    Returns:
-        list: List of dicts with zone summary
-    """
-    if df.empty:
+    """Get deterministic per-zone summaries for eligible or already-filtered data."""
+    population = normalize_runway_data(df)
+    if population.empty:
         return []
-    
+
     summaries = []
-    for zone in sorted(df["zone"].unique()):
-        zone_data = df[df["zone"] == zone]
-        
-        status = "normal"
-        avg_stress = zone_data["stress"].mean()
-        if avg_stress > 85:
-            status = "critical"
-        elif avg_stress > 70:
-            status = "high"
-        
+    for zone in sorted(
+        set(
+            zone
+            for zone in population["zone"].map(normalize_zone).dropna()
+        )
+    ):
+        zone_data = population.loc[
+            population["zone"].map(normalize_zone) == zone
+        ]
+
+        avg_stress = mean_metric(zone_data, "stress")
+        status = "no_data"
+        if avg_stress is not None:
+            status = "critical" if avg_stress > 85 else ("high" if avg_stress > 70 else "normal")
+
         summaries.append({
             "zone": int(zone),
-            "avg_stress": round(float(avg_stress), 2),
-            "max_stress": round(float(zone_data["stress"].max()), 2),
-            "avg_rubber": round(float(zone_data["rubber_mm"].mean()), 2),
-            "avg_cracks": round(float(zone_data["cracks_mm"].mean()), 2),
-            "avg_water": round(float(zone_data["water_mm"].mean()), 2),
-            "avg_fod": round(float(zone_data["fod_weight_g"].mean()), 2),
+            "avg_stress": avg_stress,
+            "max_stress": max_metric(zone_data, "stress"),
+            "avg_rubber": mean_metric(zone_data, "rubber_mm"),
+            "max_rubber": max_metric(zone_data, "rubber_mm"),
+            "avg_cracks": mean_metric(zone_data, "cracks_mm"),
+            "max_cracks": max_metric(zone_data, "cracks_mm"),
+            "avg_water": mean_metric(zone_data, "water_mm"),
+            "max_water": max_metric(zone_data, "water_mm"),
+            "avg_fod": mean_metric(zone_data, "fod_weight_g"),
+            "max_fod": max_metric(zone_data, "fod_weight_g"),
+            "avg_temperature": mean_metric(zone_data, "temperature_C"),
+            "max_temperature": max_metric(zone_data, "temperature_C"),
+            "avg_humidity": mean_metric(zone_data, "humidity_pct"),
+            "max_humidity": max_metric(zone_data, "humidity_pct"),
             "flight_count": int(len(zone_data)),
-            "anomaly_count": int(zone_data["anomaly"].sum()),
-            "status": status
+            "anomaly_count": int(get_anomaly_statistics(zone_data)["anomalous_records"]),
+            "status": status,
         })
-    
+
     return summaries
 
 
 def get_recent_flights(df: pd.DataFrame, n: int = 50) -> list:
-    """
-    Get most recent flight records.
-    
-    Args:
-        df (pd.DataFrame): Flight data
-        n (int): Number of flights
-    
-    Returns:
-        list: Recent flight dicts
-    """
-    if df.empty:
+    population = get_base_eligible_population(df)
+    if population.empty:
         return []
-    
-    df_sorted = df.sort_values("timestamp", ascending=False).head(n)
-    
+
+    df_sorted = population.sort_values("timestamp", ascending=False).head(n)
     flights = []
     for _, row in df_sorted.iterrows():
+        timestamp = normalize_timestamp(row["timestamp"])
+        row_frame = pd.DataFrame([row])
+        flight_id = row.get("flight_id")
+        aircraft = row.get("aircraft")
         flights.append({
-            "timestamp": row["timestamp"].isoformat() if pd.notna(row["timestamp"]) else "",
-            "flight_id": str(row["flight_id"]),
-            "aircraft": str(row["aircraft"]),
+            "timestamp": timestamp.isoformat() if timestamp is not None else "",
+            "flight_id": str(flight_id) if pd.notna(flight_id) and str(flight_id).strip() else None,
+            "aircraft": str(aircraft) if pd.notna(aircraft) and str(aircraft).strip() else None,
             "zone": int(row["zone"]),
-            "rubber_mm": round(float(row["rubber_mm"]), 2),
-            "cracks_mm": round(float(row["cracks_mm"]), 2),
-            "water_mm": round(float(row["water_mm"]), 2),
-            "stress": round(float(row["stress"]), 2),
-            "fod_weight_g": round(float(row["fod_weight_g"]), 2),
-            "temperature_C": round(float(row["temperature_C"]), 1),
-            "humidity_pct": round(float(row["humidity_pct"]), 1),
-            "rain_mm": round(float(row["rain_mm"]), 2),
-            "anomaly": int(row["anomaly"])
+            "rubber_mm": mean_metric(row_frame, "rubber_mm"),
+            "cracks_mm": mean_metric(row_frame, "cracks_mm"),
+            "water_mm": mean_metric(row_frame, "water_mm"),
+            "stress": mean_metric(row_frame, "stress"),
+            "fod_weight_g": mean_metric(row_frame, "fod_weight_g"),
+            "temperature_C": mean_metric(row_frame, "temperature_C"),
+            "humidity_pct": mean_metric(row_frame, "humidity_pct"),
+            "rain_mm": mean_metric(row_frame, "rain_mm"),
+            "anomaly": int(row["anomaly"]) if is_valid_metric_value("anomaly", row.get("anomaly")) else None,
         })
-    
     return flights
 
 
 def get_flights_by_zone(df: pd.DataFrame, zone: int, n: int = 20) -> list:
-    """
-    Get recent flights for a specific zone.
-    
-    Args:
-        df (pd.DataFrame): Flight data
-        zone (int): Zone number
-        n (int): Number of flights
-    
-    Returns:
-        list: Flight dicts for that zone
-    """
-    if df.empty:
+    normalized_zone = normalize_zone(zone)
+    if normalized_zone is None:
         return []
-    
-    df_zone = df[df["zone"] == zone].sort_values("timestamp", ascending=False).head(n)
+    population = get_base_eligible_population(df)
+    df_zone = population.loc[
+        population["zone"].map(normalize_zone) == normalized_zone
+    ]
     return get_recent_flights(df_zone, n)
 
 
-def get_active_alerts(df: pd.DataFrame, thresholds: dict = None) -> list:
-    """
-    Get records that trigger alerts based on thresholds.
-    
-    Args:
-        df (pd.DataFrame): Flight data
-        thresholds (dict): Threshold values
-    
-    Returns:
-        list: Alert records
-    """
-    if df.empty:
-        return []
-    
+ANOMALY_THRESHOLDS = {
+    "stress": 75,
+    "rubber_mm": 2,
+    "cracks_mm": 20,
+    "fod_weight_g": 1000,
+}
+
+
+def classify_anomaly_record(row: Any) -> Dict[str, Any]:
+    """Three-state deterministic anomaly classification."""
+    values = row if isinstance(row, pd.Series) else pd.Series(row)
+    valid = {
+        "stress": is_valid_metric_value("stress", values.get("stress")),
+        "rubber_mm": is_valid_metric_value("rubber_mm", values.get("rubber_mm")),
+        "cracks_mm": is_valid_metric_value("cracks_mm", values.get("cracks_mm")),
+        "fod_weight_g": is_valid_metric_value("fod_weight_g", values.get("fod_weight_g")),
+    }
+    reasons = []
+
+    if valid["stress"] and coerce_finite_number(values.get("stress")) > ANOMALY_THRESHOLDS["stress"]:
+        reasons.append("stress > 75")
+    if valid["rubber_mm"] and coerce_finite_number(values.get("rubber_mm")) < ANOMALY_THRESHOLDS["rubber_mm"]:
+        reasons.append("rubber_mm < 2")
+    if valid["cracks_mm"] and coerce_finite_number(values.get("cracks_mm")) > ANOMALY_THRESHOLDS["cracks_mm"]:
+        reasons.append("cracks_mm > 20")
+    if valid["fod_weight_g"] and coerce_finite_number(values.get("fod_weight_g")) > ANOMALY_THRESHOLDS["fod_weight_g"]:
+        reasons.append("fod_weight_g > 1000")
+
+    if reasons:
+        return {"classification": "anomalous", "reasons": reasons}
+    if all(valid.values()):
+        return {"classification": "normal", "reasons": []}
+    return {"classification": "unknown", "reasons": []}
+
+
+def get_anomaly_statistics(df: pd.DataFrame) -> Dict[str, Any]:
+    population = normalize_runway_data(df)
+    anomalous = 0
+    normal = 0
+    for _, row in population.iterrows():
+        result = classify_anomaly_record(row)
+        if result["classification"] == "anomalous":
+            anomalous += 1
+        elif result["classification"] == "normal":
+            normal += 1
+    classifiable = anomalous + normal
+    rate = round((100 * anomalous / classifiable), 2) if classifiable else None
+    return {
+        "anomalous_records": anomalous,
+        "normal_records": normal,
+        "classifiable_records": classifiable,
+        "unknown_records": int(len(population) - classifiable),
+        "anomaly_rate": rate,
+    }
+
+
+def get_analytics_summary(df: pd.DataFrame, as_of: Optional[Any] = None) -> Dict[str, Any]:
+    end = normalize_as_of(as_of)
+    population = get_lifetime_population(df, end)
+    if population.empty:
+        return {
+            "total_flights": 0,
+            "total_zones": 0,
+            "anomaly_count": 0,
+            "anomaly_rate": None,
+            "worst_zone": None,
+            "worst_zone_status": None,
+            "avg_stress": None,
+            "max_stress": None,
+            "avg_rubber": None,
+            "avg_temperature": None,
+            "avg_humidity": None,
+            "maintenance_urgent_zones": [],
+            "maintenance_inspect_zones": [],
+        }
+
+    zone_summaries = get_zone_summary(population)
+    anomaly = get_anomaly_statistics(population)
+    stress_candidates = [
+        summary for summary in zone_summaries
+        if summary["avg_stress"] is not None
+    ]
+    worst = None
+    if stress_candidates:
+        worst = min(
+            stress_candidates,
+            key=lambda summary: (-summary["avg_stress"], summary["zone"]),
+        )
+
+    return {
+        "total_flights": int(len(population)),
+        "total_zones": int(len(set(population["zone"].map(normalize_zone).dropna()))),
+        "anomaly_count": int(anomaly["anomalous_records"]),
+        "anomaly_rate": anomaly["anomaly_rate"],
+        "worst_zone": worst["zone"] if worst is not None else None,
+        "worst_zone_status": worst["status"] if worst is not None else None,
+        "avg_stress": mean_metric(population, "stress"),
+        "max_stress": max_metric(population, "stress"),
+        "avg_rubber": mean_metric(population, "rubber_mm"),
+        "avg_temperature": mean_metric(population, "temperature_C"),
+        "avg_humidity": mean_metric(population, "humidity_pct"),
+        "maintenance_urgent_zones": [
+            summary["zone"] for summary in zone_summaries
+            if summary["status"] == "critical"
+        ],
+        "maintenance_inspect_zones": [
+            summary["zone"] for summary in zone_summaries
+            if summary["status"] == "high"
+        ],
+    }
+
+
+def get_active_alerts(
+    df: pd.DataFrame,
+    thresholds: dict = None,
+    as_of: Optional[Any] = None,
+) -> list:
     if thresholds is None:
         thresholds = {
             "stress": 85,
             "rubber_mm": 5,
             "cracks_mm": 10,
             "water_mm": 3,
-            "fod_weight_g": 50
+            "fod_weight_g": 50,
         }
-    
+    # Alerts are derived from the operational window. Keep as_of injectable
+    # for deterministic callers by accepting the optional third argument.
+    end = normalize_as_of(as_of)
+    population = get_operational_population(df, end)
+    if population.empty:
+        return []
+
     alerts = []
-    
-    for _, row in df.iterrows():
+    severity_rank = {"medium": 1, "high": 2, "critical": 3}
+    for _, row in population.iterrows():
+        timestamp = normalize_timestamp(row["timestamp"])
+        if timestamp is None:
+            continue
+        zone = normalize_zone(row["zone"])
+        if zone is None:
+            continue
+
         reasons = []
-        severity = "normal"
-        
-        if row["stress"] > thresholds["stress"]:
-            reasons.append(f"High stress ({row['stress']:.0f}%)")
-            severity = "critical"
-        
-        if row["rubber_mm"] > thresholds["rubber_mm"]:
-            reasons.append(f"Rubber buildup ({row['rubber_mm']:.1f}mm)")
-            if severity != "critical":
-                severity = "high"
-        
-        if row["cracks_mm"] > thresholds["cracks_mm"]:
-            reasons.append(f"Surface cracks ({row['cracks_mm']:.1f}mm)")
-            if severity == "normal":
-                severity = "medium"
-        
-        if row["water_mm"] > thresholds["water_mm"]:
-            reasons.append(f"Water accumulation ({row['water_mm']:.1f}mm)")
-            if severity == "normal":
-                severity = "medium"
-        
-        if row["fod_weight_g"] > thresholds["fod_weight_g"]:
-            reasons.append(f"FOD detected ({row['fod_weight_g']:.0f}g)")
-            if severity == "normal":
-                severity = "high"
-        
-        if row["anomaly"] > 0:
+        severities = []
+        stress = coerce_finite_number(row.get("stress"))
+        rubber = coerce_finite_number(row.get("rubber_mm"))
+        cracks = coerce_finite_number(row.get("cracks_mm"))
+        water = coerce_finite_number(row.get("water_mm"))
+        fod = coerce_finite_number(row.get("fod_weight_g"))
+
+        if is_valid_metric_value("stress", stress) and stress > thresholds["stress"]:
+            reasons.append(f"High simulated stress score ({stress:.0f}/100)")
+            severities.append("critical")
+        if is_valid_metric_value("rubber_mm", rubber) and rubber > thresholds["rubber_mm"]:
+            reasons.append(f"Rubber buildup ({rubber:.1f}mm)")
+            severities.append("high")
+        if is_valid_metric_value("cracks_mm", cracks) and cracks > thresholds["cracks_mm"]:
+            reasons.append(f"Surface cracks ({cracks:.1f}mm)")
+            severities.append("medium")
+        if is_valid_metric_value("water_mm", water) and water > thresholds["water_mm"]:
+            reasons.append(f"Water accumulation ({water:.1f}mm)")
+            severities.append("medium")
+        if is_valid_metric_value("fod_weight_g", fod) and fod > thresholds["fod_weight_g"]:
+            reasons.append(f"FOD detected ({fod:.0f}g)")
+            severities.append("high")
+        if is_valid_metric_value("anomaly", row.get("anomaly")) and coerce_finite_number(row.get("anomaly")) > 0:
             reasons.append("Anomaly detected")
-            if severity == "normal":
-                severity = "medium"
-        
+            severities.append("medium")
+
         if reasons:
+            severity = max(severities, key=lambda value: severity_rank[value])
             alerts.append({
-                "timestamp": row["timestamp"].isoformat() if pd.notna(row["timestamp"]) else "",
-                "flight_id": str(row["flight_id"]),
-                "aircraft": str(row["aircraft"]),
-                "zone": int(row["zone"]),
+                "timestamp": timestamp.isoformat(),
+                "flight_id": str(row["flight_id"]) if pd.notna(row.get("flight_id")) and str(row["flight_id"]).strip() else None,
+                "aircraft": str(row["aircraft"]) if pd.notna(row.get("aircraft")) and str(row["aircraft"]).strip() else None,
+                "zone": zone,
                 "severity": severity,
                 "reasons": reasons,
-                "stress": round(float(row["stress"]), 2),
-                "rubber_mm": round(float(row["rubber_mm"]), 2),
-                "cracks_mm": round(float(row["cracks_mm"]), 2),
-                "water_mm": round(float(row["water_mm"]), 2),  
-                "fod_weight_g": round(float(row["fod_weight_g"]), 2)
+                "stress": round(stress, 2) if is_valid_metric_value("stress", stress) else None,
+                "rubber_mm": round(rubber, 2) if is_valid_metric_value("rubber_mm", rubber) else None,
+                "cracks_mm": round(cracks, 2) if is_valid_metric_value("cracks_mm", cracks) else None,
+                "water_mm": round(water, 2) if is_valid_metric_value("water_mm", water) else None,
+                "fod_weight_g": round(fod, 2) if is_valid_metric_value("fod_weight_g", fod) else None,
             })
-    
-    return sorted(alerts, key=lambda x: {
-        "critical": 0,
-        "high": 1,
-        "medium": 2,
-        "normal": 3
-    }.get(x["severity"], 4), reverse=True)
+
+    alerts.sort(
+        key=lambda alert: (
+            -severity_rank[alert["severity"]],
+            -pd.Timestamp(alert["timestamp"]).timestamp(),
+        )
+    )
+    return alerts
 
 
-def get_time_series(df: pd.DataFrame, metric: str, zone: int = None) -> dict:
-    """
-    Get time series data for a metric.
-    
-    Args:
-        df (pd.DataFrame): Flight data
-        metric (str): Metric name (stress, rubber_mm, etc.)
-        zone (int): Filter by zone (optional)
-    
-    Returns:
-        dict: Time series with labels and datasets
-    """
-    if df.empty or metric not in df.columns:
+def get_active_alerts_for_window(
+    df: pd.DataFrame,
+    thresholds: dict = None,
+    as_of: Optional[Any] = None,
+) -> list:
+    end = normalize_as_of(as_of)
+    return get_active_alerts(df, thresholds, as_of=end)
+
+
+def get_time_series(
+    df: pd.DataFrame,
+    metric: str,
+    zone: int = None,
+    as_of: Optional[Any] = None,
+) -> dict:
+    supported_metrics = (
+        "stress",
+        "rubber_mm",
+        "cracks_mm",
+        "water_mm",
+        "fod_weight_g",
+        "temperature_C",
+        "humidity_pct",
+        "rain_mm",
+    )
+    if metric not in supported_metrics:
         return {"labels": [], "datasets": []}
-    
+
+    end = normalize_as_of(as_of)
+    population = get_24h_population(df, end)
+    if population.empty:
+        return {"labels": [], "datasets": []}
+
     if zone is not None:
-        df_filtered = df[df["zone"] == zone]
+        normalized_zone = normalize_zone(zone)
+        if normalized_zone is None:
+            return {"labels": [], "datasets": []}
+        population = population.loc[
+            population["zone"].map(normalize_zone) == normalized_zone
+        ]
     else:
-        df_filtered = df
-    
-    df_sorted = df_filtered.sort_values("timestamp")
-    
-    # For multiple zones, group by zone
-    if zone is None and len(df_filtered["zone"].unique()) > 1:
-        datasets = []
-        colors = ["#00d4ff", "#00ff88", "#ffaa00", "#ff3333", "#0099ff"]
-        
-        for i, z in enumerate(sorted(df_filtered["zone"].unique())):
-            z_data = df_sorted[df_sorted["zone"] == z]
-            datasets.append({
-                "label": f"Zone {int(z):02d}",
-                "data": z_data[metric].tolist(),
-                "borderColor": colors[i % len(colors)],
-                "backgroundColor": f"{colors[i % len(colors)]}20",
-                "tension": 0.3
-            })
-        
-        return {
-            "labels": [t.isoformat() for t in df_sorted["timestamp"].unique()],
-            "datasets": datasets
-        }
-    else:
-        return {
-            "labels": [t.isoformat() for t in df_sorted["timestamp"]],
-            "datasets": [{
-                "label": metric.replace("_", " ").title(),
-                "data": df_sorted[metric].tolist(),
-                "borderColor": "#00d4ff",
-                "backgroundColor": "#00d4ff40",
-                "tension": 0.3
-            }]
-        }
+        normalized_zone = None
+    if population.empty:
+        return {"labels": [], "datasets": []}
+
+    timestamps = sorted(
+        set(
+            timestamp
+            for timestamp in population["timestamp"].map(normalize_timestamp).dropna()
+        )
+    )
+    labels = [timestamp.isoformat() for timestamp in timestamps]
+
+    zones = (
+        [normalized_zone]
+        if normalized_zone is not None
+        else sorted(set(population["zone"].map(normalize_zone).dropna()))
+    )
+    colors = ["#00d4ff", "#00ff88", "#ffaa00", "#ff3333", "#0099ff"]
+    datasets = []
+    for index, zone_id in enumerate(zones):
+        zone_data = population.loc[
+            population["zone"].map(normalize_zone) == zone_id
+        ]
+        grouped = {}
+        for _, row in zone_data.iterrows():
+            timestamp = normalize_timestamp(row["timestamp"])
+            if timestamp is None:
+                continue
+            value = coerce_finite_number(row.get(metric))
+            if is_valid_metric_value(metric, value):
+                grouped.setdefault(timestamp, []).append(value)
+
+        values = [
+            round(sum(grouped[timestamp]) / len(grouped[timestamp]), 2)
+            if timestamp in grouped
+            else None
+            for timestamp in timestamps
+        ]
+        color = colors[index % len(colors)]
+        if normalized_zone is not None or len(zones) == 1:
+            dataset_label = metric.replace("_", " ").title()
+        else:
+            dataset_label = f"Zone {int(zone_id):02d}"
+        datasets.append({
+            "label": dataset_label,
+            "data": values,
+            "borderColor": color,
+            "backgroundColor": f"{color}20",
+            "tension": 0.3,
+        })
+
+    return {"labels": labels, "datasets": datasets}
 
 
-def get_heatmap_data(df: pd.DataFrame) -> dict:
-    """
-    Get zone × metric heatmap data.
-    
-    Args:
-        df (pd.DataFrame): Flight data
-    
-    Returns:
-        dict: Heatmap matrix
-    """
-    if df.empty:
+def get_heatmap_data(df: pd.DataFrame, as_of: Optional[Any] = None) -> dict:
+    population = get_lifetime_population(df, as_of)
+    if population.empty:
         return {"zones": [], "metrics": [], "data": []}
-    
-    zones = sorted(df["zone"].unique())
+
+    zones = sorted(set(population["zone"].map(normalize_zone).dropna()))
     metrics = ["stress", "rubber_mm", "cracks_mm", "water_mm", "fod_weight_g"]
-    
-    # Normalize metrics to 0-100 risk scale
-    risk_map = {
-        "stress": (0, 100),
-        "rubber_mm": (0, 20),
-        "cracks_mm": (0, 50),
-        "water_mm": (0, 20),
-        "fod_weight_g": (0, 500)
-    }
-    
     data = []
     for zone in zones:
-        zone_data = df[df["zone"] == zone]
-        row = []
-        for metric in metrics:
-            avg_val = zone_data[metric].mean()
-            min_val, max_val = risk_map[metric]
-            risk_pct = min(100, max(0, (avg_val / max_val) * 100))
-            row.append(round(risk_pct, 1))
-        data.append(row)
-    
+        zone_data = population.loc[
+            population["zone"].map(normalize_zone) == zone
+        ]
+        data.append([
+            mean_metric(zone_data, metric)
+            for metric in metrics
+        ])
+
     return {
-        "zones": [int(z) for z in zones],
-        "metrics": ["Stress %", "Rubber mm", "Cracks mm", "Water mm", "FOD g"],
-        "data": data
+        "zones": [int(zone) for zone in zones],
+        "metrics": ["Stress score", "Rubber (mm)", "Cracks (mm)", "Water (mm)", "FOD (g)"],
+        "data": data,
     }
 
 

@@ -7,7 +7,7 @@ Indian airports, aircraft types, and airlines
 import sqlite3
 import pandas as pd
 import numpy as np
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 
 if __package__:
@@ -76,7 +76,7 @@ def generate_flight_data():
     data = []
     
     # Start from 24 hours ago
-    base_time = datetime.now() - timedelta(hours=24)
+    base_time = datetime.now(timezone.utc) - timedelta(hours=24)
     
     for _ in range(NUM_FLIGHTS):
         # Random timestamp within last 24 hours

@@ -13,8 +13,15 @@ import pandas as pd
 from database import (
     DataSourceUnavailableError,
     get_active_alerts,
+    get_anomaly_statistics,
+    get_operational_population,
     get_zone_summary,
     load_data,
+    mean_metric,
+    max_metric,
+    normalize_as_of,
+    normalize_zone,
+    normalize_timestamp,
 )
 from routes.alerts import DEFAULT_THRESHOLDS
 
@@ -177,36 +184,21 @@ class ConnectionManager:
     def _build_live_update_sync(self) -> Optional[dict]:
         """Build live update message with current zone status and KPIs"""
         try:
+            as_of = datetime.now(timezone.utc)
             data = load_data(strict=True)
             if not isinstance(data, pd.DataFrame):
                 raise TypeError("Dashboard data loader did not return a DataFrame")
 
-            alert_data = data.copy()
-            alert_columns = (
-                "stress",
-                "rubber_mm",
-                "cracks_mm",
-                "water_mm",
-                "fod_weight_g",
-                "anomaly",
-            )
-            for column in alert_columns:
-                if column not in alert_data:
-                    alert_data[column] = float("nan")
-                else:
-                    alert_data[column] = pd.to_numeric(
-                        alert_data[column],
-                        errors="coerce",
-                    )
-            alerts = get_active_alerts(alert_data, DEFAULT_THRESHOLDS)
-            recent_data = self._get_recent_data(data)
-            usable_data = self._get_usable_data(recent_data)
-            zone_summaries = get_zone_summary(usable_data)
+            alerts = get_active_alerts(data, DEFAULT_THRESHOLDS, as_of)
+            recent_data = get_operational_population(data, as_of)
+            zone_summaries = get_zone_summary(recent_data)
 
             zones_status = {}
             for summary in zone_summaries:
                 zone_id = summary["zone"]
-                zone_data = usable_data[usable_data["zone"] == zone_id]
+                zone_data = recent_data[
+                    recent_data["zone"].map(normalize_zone) == zone_id
+                ]
                 avg_stress = self._finite_number(summary["avg_stress"])
                 status_str = (
                     summary["status"].upper()
@@ -218,8 +210,8 @@ class ConnectionManager:
                     "status": status_str,
                     "avg_stress": avg_stress,
                     "avg_rubber": self._finite_number(summary["avg_rubber"]),
-                    "max_temp": self._aggregate(zone_data, "temperature_C", "max"),
-                    "max_humidity": self._aggregate(zone_data, "humidity_pct", "max"),
+                    "max_temp": max_metric(zone_data, "temperature_C"),
+                    "max_humidity": max_metric(zone_data, "humidity_pct"),
                     "anomalies": int(summary["anomaly_count"]),
                 }
 
@@ -233,20 +225,19 @@ class ConnectionManager:
                     worst_stress = zone_data["avg_stress"]
                     worst_zone = zone_data["name"]
 
-            anomaly_values = usable_data["anomaly"]
-            flight_ids = usable_data["flight_id"].replace("", pd.NA).dropna()
+            anomaly = get_anomaly_statistics(recent_data)
             payload = {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": as_of.isoformat(),
                 "type": "live_update",
                 "zones": zones_status,
                 "active_alerts": len(alerts),
                 "kpis": {
-                    "flights": int(flight_ids.nunique()),
-                    "anomalies": int((anomaly_values == 1).sum()),
+                    "flights": int(len(recent_data)),
+                    "anomalies": int(anomaly["anomalous_records"]),
                     "worst_zone": worst_zone,
-                    "avg_stress": self._aggregate(usable_data, "stress", "mean"),
-                    "avg_rubber": self._aggregate(usable_data, "rubber_mm", "mean"),
-                    "max_stress": self._aggregate(usable_data, "stress", "max"),
+                    "avg_stress": mean_metric(recent_data, "stress"),
+                    "avg_rubber": mean_metric(recent_data, "rubber_mm"),
+                    "max_stress": max_metric(recent_data, "stress"),
                 },
             }
             self._payload_failure_logged = False
@@ -271,24 +262,20 @@ class ConnectionManager:
         now: Optional[datetime] = None,
         local_timezone=None,
     ) -> pd.DataFrame:
+        as_of = datetime.now(timezone.utc) if now is None else now
+        end = normalize_as_of(as_of)
+        start = end - timedelta(hours=1)
         if data.empty or "timestamp" not in data.columns:
             return data.iloc[0:0].copy()
-
-        converted = data["timestamp"].map(
+        recent = data.copy()
+        timestamps = recent["timestamp"].map(
             lambda value: cls._timestamp_to_utc(value, local_timezone)
         )
-        timestamps = pd.to_datetime(converted, errors="coerce", utc=True)
-        now_utc = pd.Timestamp(
-            datetime.now(timezone.utc) if now is None else now
+        mask = timestamps.map(
+            lambda value: pd.notna(value) and start <= value < end
         )
-        if now_utc.tzinfo is None:
-            now_utc = now_utc.to_pydatetime().astimezone(timezone.utc)
-        else:
-            now_utc = now_utc.tz_convert("UTC")
-        cutoff = now_utc - pd.Timedelta(hours=1)
-        recent_mask = timestamps.notna() & (timestamps >= cutoff)
-        recent = data.loc[recent_mask].copy()
-        recent["timestamp"] = timestamps.loc[recent_mask]
+        recent = recent.loc[mask].copy()
+        recent["timestamp"] = timestamps.loc[mask]
         return recent
 
     @staticmethod
@@ -345,10 +332,9 @@ class ConnectionManager:
             else:
                 prepared[column] = prepared[column].fillna("")
 
-        valid_zone = prepared["zone"].notna() & (prepared["zone"] % 1 == 0)
-        measurement_columns = numeric_columns[1:]
-        has_measurement = prepared[list(measurement_columns)].notna().any(axis=1)
-        usable = prepared.loc[valid_zone & has_measurement].copy()
+        prepared["zone"] = prepared["zone"].map(normalize_zone)
+        valid_zone = prepared["zone"].notna()
+        usable = prepared.loc[valid_zone].copy()
         usable["zone"] = usable["zone"].astype(int)
         return usable
 

@@ -206,7 +206,7 @@ def test_stale_readings_are_excluded_from_live_payload(runway_database, monkeypa
             importlib.import_module("routes.alerts").DEFAULT_THRESHOLDS,
         )
     )
-    assert payload["active_alerts"] == 1
+    assert payload["active_alerts"] == 0
     assert payload["kpis"]["flights"] == 0
     assert payload["kpis"]["anomalies"] == 0
     assert payload["kpis"]["avg_stress"] is None
@@ -234,6 +234,85 @@ def test_null_measurements_remain_unavailable(runway_database):
     assert zone["max_humidity"] is None
     assert zone["anomalies"] == 0
     assert payload["kpis"]["avg_stress"] is None
+    json.dumps(payload, allow_nan=False)
+
+
+def test_all_unavailable_measurements_preserve_eligible_websocket_record(runway_database):
+    insert_runway_row(
+        runway_database,
+        stress=None,
+        rubber_mm=None,
+        cracks_mm=None,
+        water_mm=None,
+        fod_weight_g=None,
+        temperature_C=None,
+        humidity_pct=None,
+        anomaly=None,
+    )
+
+    payload = build_payload()
+
+    assert payload["kpis"]["flights"] == 1
+    assert payload["kpis"]["anomalies"] == 0
+    assert payload["zones"][1]["status"] == "NO_DATA"
+    assert payload["zones"][1]["avg_stress"] is None
+    assert payload["zones"][1]["avg_rubber"] is None
+    assert payload["zones"][1]["max_temp"] is None
+    assert payload["zones"][1]["max_humidity"] is None
+    json.dumps(payload, allow_nan=False)
+
+
+def test_websocket_temperature_and_humidity_use_shared_validation(runway_database):
+    insert_runway_row(
+        runway_database,
+        humidity_pct=60.0,
+        temperature_C=25.0,
+    )
+    insert_runway_row(
+        runway_database,
+        flight_id="FL0002",
+        humidity_pct=150.0,
+        temperature_C=-40.0,
+    )
+    insert_runway_row(
+        runway_database,
+        flight_id="FL0003",
+        humidity_pct=-1.0,
+        temperature_C=float("inf"),
+    )
+    insert_runway_row(
+        runway_database,
+        flight_id="FL0004",
+        humidity_pct=float("inf"),
+        temperature_C=float("nan"),
+    )
+
+    payload = build_payload()
+
+    assert payload["zones"][1]["max_humidity"] == 60.0
+    assert payload["zones"][1]["max_temp"] == 25.0
+    json.dumps(payload, allow_nan=False)
+
+
+def test_websocket_entirely_invalid_temperature_and_humidity_return_null(
+    runway_database,
+):
+    insert_runway_row(
+        runway_database,
+        humidity_pct=150.0,
+        temperature_C=float("inf"),
+    )
+    insert_runway_row(
+        runway_database,
+        flight_id="FL0002",
+        humidity_pct=-1.0,
+        temperature_C=float("nan"),
+    )
+
+    payload = build_payload()
+
+    assert payload["zones"][1]["max_humidity"] is None
+    assert payload["zones"][1]["max_temp"] is None
     json.dumps(payload, allow_nan=False)
 
 
